@@ -42,11 +42,15 @@ py "<SKILL_DIR>/scripts/doctor.py" --install
 # 多模态宿主模型（Gemini / Claude / GPT-4o / GLM-4V / Qwen-VL）
 py "<SKILL_DIR>/scripts/prepare_video.py" --url "<VIDEO_URL>"
 
+# 仅截取长课中的指定片段（例如只要 10:00 到 25:00 的内容）
+py "<SKILL_DIR>/scripts/prepare_video.py" --url "<VIDEO_URL>" --range "10:00-25:00"
+
 # 纯文本宿主模型（DeepSeek-V3 / R1 等）追加 --ocr 自动附带板书/PPT 识别文本
 py "<SKILL_DIR>/scripts/prepare_video.py" --url "<VIDEO_URL>" --ocr
 ```
 
 **特殊场景处理**（详阅 [platform-playbook.md](./references/platform-playbook.md)）：
+- **大课片段切片（`--range`）**：用户只需某一段内容（如“只整理 10:00-25:00 的洛必达法则”）时，直接传 `--range "10:00-25:00"`，缓存按区间独立隔离，进度与 ETA 实时输出至 `stderr`（不污染 `stdout` JSON）。
 - **多P合集选集**：用户发来合集总链接且未指明哪一集时，先运行 `py "<SKILL_DIR>/scripts/probe_video.py" --url "<VIDEO_URL>" --list-pages`（B站 0.2 秒返回全部小节标题与时长）。
 - **无字幕纯口播课**：可追加 `--auto-asr` 仅流式拉取极小低码率音频转写带时间轴字幕。
 - **B站 1080P 与 AI 字幕**：如返回访客模式警告且用户需要读取 B站官方 AI 字幕，可运行 `auth_bilibili.py --generate` 展示二维码扫码一次永久缓存。
@@ -81,10 +85,12 @@ py "<SKILL_DIR>/scripts/prepare_video.py" --url "<VIDEO_URL>" --ocr
 
 ---
 
-### 第 4 步：双通道渲染 Word + PDF 并 1 次拼图视觉验收（`render_notes.py`）
+### 第 4 步：自动质量校验 + 双通道渲染 Word + PDF 并 1 次拼图视觉验收（`render_notes.py`）
 
 ```bash
-py "<SKILL_DIR>/scripts/render_notes.py" --input "<JOB_DIR>/note_payload.json" --out-dir "<OUTPUT_DIR>" --render-preview
+# 可省略 --out-dir（自动读取 NOTEEASY_OUTPUT_DIR 或 noteeasy.local.json 中的默认输出目录）
+py "<SKILL_DIR>/scripts/render_notes.py" --input "<JOB_DIR>/note_payload.json" --render-preview
 ```
+- **零 Token 自动质量校验**：渲染前自动调用 `validate_notes.py` 核对 LaTeX 花括号与 `$` 闭合、检查插图文件是否存在、拦截误填 `contact_sheet.jpg`、并对照 `probe.json` / `frames_manifest.json` 提示插图时间跨度异常或大段未覆盖课程区间（需严格阻断时可追加 `--strict`）。
 - 一次同步产出同名 `.docx`（原生真上下标公式）与 `.pdf`（自动注入侧边栏目录书签 + 页码），如需 Obsidian/Notion 版可追加 `--with-md`。
 - **1 次视觉质检**：直接用 `read_file` 查看返回的 **`preview_sheet_path`（`preview_sheet.png`）** 一次通览全部页面版式，确认无乱码、无黑屏废片、无断页异常后，即可向用户交付 `.docx` 与 `.pdf` 文件链接。

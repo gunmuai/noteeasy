@@ -101,17 +101,49 @@ def get_bilibili_cookie_path() -> Path:
     return cookie_dir / "bilibili.txt"
 
 
-def build_video_cache_key(url: str, page: int | None = None) -> str:
-    """Build a stable, filesystem-safe cache key from video platform + ID + part number."""
+def parse_time_range(raw: str | None) -> tuple[float, float] | None:
+    """Parse clip slice string like '10:00-25:00' or '600-1500' into (start_sec, end_sec)."""
+    if not raw or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    if "-" not in text:
+        raise ValueError(f"时间区间格式应为 START-END（如 10:00-25:00），收到: {raw}")
+    left, right = text.split("-", 1)
+    start_s = parse_timestamp(left)
+    end_s = parse_timestamp(right)
+    if end_s <= start_s:
+        raise ValueError(f"时间区间结束时间必须大于开始时间: {raw}")
+    return round(start_s, 2), round(end_s, 2)
+
+
+def emit_progress(stage: str, current: int, total: int, detail: str = "", eta_sec: float | None = None) -> None:
+    """Emit structured real-time progress to stderr (never pollutes stdout JSON)."""
+    pct = int(round((current / float(max(1, total))) * 100))
+    eta_str = f" | ETA {eta_sec:.1f}s" if (eta_sec is not None and eta_sec >= 0.1) else ""
+    extra = f" | {detail}" if detail else ""
+    try:
+        sys.stderr.write(f"[NoteEasy {stage}] {current}/{total} ({pct}%){eta_str}{extra}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
+def build_video_cache_key(
+    url: str,
+    page: int | None = None,
+    time_range: tuple[float, float] | None = None,
+) -> str:
+    """Build a stable, filesystem-safe cache key from video platform + ID + part number + optional slice range."""
     plat = detect_platform(url)
     parsed = urlparse(url)
     qs = dict(parse_qsl(parsed.query))
+    range_suffix = f"_r{int(time_range[0])}-{int(time_range[1])}" if time_range else ""
 
     if plat == "bilibili":
         m = re.search(r"(BV[0-9A-Za-z]{10}|av\d+)", url, re.IGNORECASE)
         vid = m.group(1) if m else hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
         p_num = page if page is not None else (int(qs["p"]) if qs.get("p", "").isdigit() else 1)
-        return f"bilibili_{vid}_p{p_num}"
+        return f"bilibili_{vid}_p{p_num}{range_suffix}"
 
     if plat == "youtube":
         vid = qs.get("v")
@@ -120,16 +152,20 @@ def build_video_cache_key(url: str, page: int | None = None) -> str:
         if not vid:
             m = re.search(r"/(?:shorts|embed|live)/([A-Za-z0-9_-]{6,})", parsed.path)
             vid = m.group(1) if m else hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
-        return f"youtube_{vid}"
+        return f"youtube_{vid}{range_suffix}"
 
     digest = hashlib.sha1(url.strip().encode("utf-8")).hexdigest()[:12]
     suffix = f"_p{page}" if page is not None else ""
-    return f"{plat}_{digest}{suffix}"
+    return f"{plat}_{digest}{suffix}{range_suffix}"
 
 
-def get_job_cache_dir(url: str, page: int | None = None) -> Path:
-    """Return deterministic staged cache directory for a given video (and episode/part)."""
-    job_dir = get_noteeasy_home() / "jobs" / build_video_cache_key(url, page=page)
+def get_job_cache_dir(
+    url: str,
+    page: int | None = None,
+    time_range: tuple[float, float] | None = None,
+) -> Path:
+    """Return deterministic staged cache directory for a given video (and episode/part/range)."""
+    job_dir = get_noteeasy_home() / "jobs" / build_video_cache_key(url, page=page, time_range=time_range)
     job_dir.mkdir(parents=True, exist_ok=True)
     return job_dir
 

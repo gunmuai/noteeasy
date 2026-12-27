@@ -29,10 +29,12 @@ from common import (
     build_jump_url,
     configure_stdio_utf8,
     default_headers_for_url,
+    emit_progress,
     find_ffmpeg,
     format_ffmpeg_headers,
     format_timestamp,
     get_logger,
+    parse_time_range,
     parse_timestamp,
 )
 
@@ -424,15 +426,32 @@ def _safe_unlink(path_str: str | None) -> None:
         _LOG.debug("清理临时文件 %s 失败: %s", path_str, exc)
 
 
-def build_discovery_grid(duration_sec: float, interval_sec: float | None, max_probes: int) -> list[float]:
+def build_discovery_grid(
+    duration_sec: float,
+    interval_sec: float | None,
+    max_probes: int,
+    time_range: tuple[float, float] | None = None,
+) -> list[float]:
+    if time_range:
+        r_start, r_end = time_range
+        if duration_sec > 0:
+            r_end = min(r_end, duration_sec - 0.5)
+        span = max(1.0, r_end - r_start)
+        step = interval_sec if (interval_sec and interval_sec > 0) else max(10.0, span / max(4, max_probes))
+        points: list[float] = []
+        cur = r_start + min(4.0, step * 0.2)
+        while cur <= r_end and len(points) < max_probes:
+            points.append(round(cur, 1))
+            cur += step
+        return points or [round((r_start + r_end) * 0.5, 1)]
+
     if duration_sec <= 0:
-        # Unknown duration fallback: probe first 20 minutes every 60s
         return [float(t) for t in range(15, 1200, 60)][:max_probes]
 
     margin = min(10.0, duration_sec * 0.03)
     usable = max(1.0, duration_sec - 2 * margin)
     step = interval_sec if (interval_sec and interval_sec > 0) else max(20.0, usable / max(4, max_probes))
-    points: list[float] = []
+    points = []
     cur = margin + min(8.0, step * 0.25)
     while cur < duration_sec - margin and len(points) < max_probes:
         points.append(round(cur, 1))
@@ -498,6 +517,11 @@ def main() -> int:
     parser.add_argument(
         "--timestamps",
         help="Comma-separated target timestamps in seconds or MM:SS / HH:MM:SS (e.g. '01:20,04:45,310')",
+    )
+    parser.add_argument(
+        "--range",
+        dest="time_range",
+        help="Optional lecture time slice to extract (e.g. '10:00-25:00')",
     )
     parser.add_argument(
         "--settle-offset",
@@ -589,6 +613,10 @@ def main() -> int:
             ffmpeg_bin, audio_target_url, headers, a_start, a_dur, audio_file
         )
 
+    parsed_range = parse_time_range(args.time_range)
+    if not parsed_range and isinstance(probe_data.get("time_range"), list) and len(probe_data["time_range"]) == 2:
+        parsed_range = (float(probe_data["time_range"][0]), float(probe_data["time_range"][1]))
+
     target_timestamps: list[float] = []
     mode_used = "targeted"
     if args.timestamps:
@@ -599,13 +627,19 @@ def main() -> int:
             ts = parse_timestamp(tok) + args.settle_offset
             if duration_sec > 2.0:
                 ts = min(max(0.5, ts), duration_sec - 1.0)
+            if parsed_range and not (parsed_range[0] <= ts <= parsed_range[1]):
+                continue
             target_timestamps.append(round(ts, 2))
     elif args.discover or not probe_data.get("candidate_timestamps"):
         mode_used = "discover"
-        target_timestamps = build_discovery_grid(duration_sec, args.interval, args.max_probes)
+        target_timestamps = build_discovery_grid(duration_sec, args.interval, args.max_probes, time_range=parsed_range)
     else:
         mode_used = "from_probe_candidates"
-        target_timestamps = [float(c["timestamp_sec"]) for c in probe_data["candidate_timestamps"]]
+        target_timestamps = [
+            float(c["timestamp_sec"])
+            for c in probe_data["candidate_timestamps"]
+            if (not parsed_range or parsed_range[0] <= float(c["timestamp_sec"]) <= parsed_range[1])
+        ]
 
     # Deduplicate requested timestamps within 1.0s
     unique_ts: list[float] = []
@@ -656,6 +690,10 @@ def main() -> int:
     use_burst = bool(args.smart_burst or (mode_used == "targeted" and not args.no_smart_burst))
 
     if to_fetch:
+        done_cnt = 0
+        total_fetch = len(to_fetch)
+        t_fetch_start = time.perf_counter()
+        emit_progress("extract", 0, total_fetch, f"缓存命中 {cache_hits} 帧，待拉取 {total_fetch} 帧")
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             future_map = {}
             for ts, fpath in to_fetch:
@@ -677,6 +715,16 @@ def main() -> int:
                 res = fut.result()
                 res["cached"] = False
                 raw_results.append(res)
+                done_cnt += 1
+                elapsed = time.perf_counter() - t_fetch_start
+                eta = (elapsed / done_cnt) * (total_fetch - done_cnt) if done_cnt < total_fetch else 0.0
+                emit_progress(
+                    "extract",
+                    done_cnt,
+                    total_fetch,
+                    f"{res.get('timestamp_label', '')} -> {'OK' if res.get('ok') else 'FAIL'}",
+                    eta_sec=eta,
+                )
 
     dedup_thresh = -1 if args.no_dedup else args.dedup_threshold
     max_keep = None if (args.timestamps and args.no_dedup) else args.max_keep

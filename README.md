@@ -11,9 +11,11 @@
 ## 核心亮点
 
 - **真正的 FFmpeg HTTP Range 远程秒级抽帧**：前置 `-ss` + `-seekable 1` + 防盗链请求头直连媒体流，单张 1080P 关键帧仅拉取约 **200~600 KB** 数据（HLS `.m3u8` 慕课流仅拉取目标秒数所在的单个 `.ts` 分片），告别漫长的整片下载与磁盘占用。
-- **分阶段视频级缓存与低 Token 极速管线（v1.3）**：
-  - **智能断点续跑**：以 `平台_视频ID_分P` 为键自动缓存 `probe.json`、`transcript.txt`、时间戳命名帧与 OCR 结果；遇到 B站/YouTube 签名流链接过期时仅刷新流地址而保留已缓存字幕/ASR，长课中断重跑零浪费；
-  - **上下文/Token 消耗直降 75%**：`prepare_video.py` 一键完成探流、抽帧与带编号九宫格拼图（`contact_sheet.jpg`），长课自动生成带行号索引的 `transcript_digest.md`，渲染验收合并输出 `preview_sheet.png`——整节 1 小时网课仅需 **4~5 次工具调用**即可走完全程。
+- **分阶段视频级缓存、零 Token 质检与高可控交互（v1.3）**：
+  - **智能断点续跑**：以 `平台_视频ID_分P`（含可选片段区间）为键自动缓存 `probe.json`、`transcript.txt`、时间戳命名帧与 OCR 结果；遇到 B站/YouTube 签名流链接过期时仅刷新流地址而保留已缓存字幕/ASR，长课中断重跑零浪费；
+  - **上下文/Token 消耗直降 75%**：`prepare_video.py` 一键完成探流、抽帧与带编号九宫格拼图（`contact_sheet.jpg`），长课自动生成带行号索引的 `transcript_digest.md`，渲染验收合并输出 `preview_sheet.png`——整节 1 小时网课仅需 **4~5 次工具调用**即可走完全程；
+  - **零 Token 确定性质量校验（`validate_notes.py`）**：渲染前自动校验 LaTeX 花括号与 `$` 闭合、插图文件存在性、防误插缩略拼图、并对照字幕/帧清单发出时间错位与大段遗漏提醒（支持 `--strict` 严控模式）；
+  - **片段切片、实时进度与默认输出目录**：全链路支持 `--range 10:00-25:00` 仅处理课程片段；抽帧过程向 `stderr` 实时输出进度百分比与 ETA（不破坏 `stdout` JSON）；支持通过 `NOTEEASY_OUTPUT_DIR` 或 `noteeasy.local.json` 全局配置默认输出目录，无需每次手写 `--out-dir`。
 - **三大主流学习场景全覆盖**：
   - **B站网课（Bilibili）**：支持单集、分P（`?p=N`）、合集，内置 `auth_bilibili.py` 官方二维码扫码会话缓存（突破 Windows 新版浏览器 Cookie `v20` 加密锁，一键解锁 **1080P 高清板书 + 官方 AI 字幕 `ai-zh`**），同时支持免登录访客降级运行。
   - **YouTube 课程**：自动优选 `avc1`（H.264）流加速单帧解码，提取章节（Chapters）并清洗自动滚动字幕重叠行。
@@ -143,6 +145,7 @@ python scripts/auth_bilibili.py
   - `noteeasy https://www.youtube.com/watch?v=...`
 - **顺手附加个性化要求**：
   - `做成期末复习笔记：<视频链接>`
+  - `只把 10:00-25:00 这一段做成图文笔记：<视频链接>`
   - `做成极简版笔记，不要自测题：<视频链接>`
   - `帮我把这节学校慕课的第 3 集做成重点图文笔记：<课程链接>`
 
@@ -186,13 +189,13 @@ python scripts/auto_note.py --url "https://www.youtube.com/watch?v=..." --provid
 
 ### 命令行分步调试组件
 
-1. **用内置示例一键验证 Word + PDF 双通道排版效果**：
+1. **用内置示例一键验证质量校验与 Word + PDF 双通道排版效果**：
    ```bash
-   python scripts/render_notes.py --input examples/sample_note_payload.json --out-dir ./output --render-preview
+   python scripts/render_notes.py --input examples/sample_note_payload.json --render-preview
    ```
-2. **解析在线视频流与字幕**：
+2. **一键探流 + 片段抽帧 + 拼图（支持 `--range` 与实时进度）**：
    ```bash
-   python scripts/probe_video.py --url "https://www.youtube.com/watch?v=..." --out-dir ./.noteeasy_work/demo
+   python scripts/prepare_video.py --url "https://www.youtube.com/watch?v=..." --range "10:00-25:00"
    ```
 3. **FFmpeg HTTP Range 远程秒级定点抽帧**：
    ```bash
@@ -222,6 +225,7 @@ noteeasy/
 │   ├── extract_frames.py          # FFmpeg HTTP Range / HLS 远程并发抽帧、防遮挡微距择优、dHash 去重与 --ocr
 │   ├── ocr_helper.py              # 三级关键帧识字引擎（可选视觉 VLM -> 离线 RapidOCR -> 系统原生 OCR）
 │   ├── transcribe_helper.py       # 远程极小音频流语音转写兜底（SenseVoice / Whisper / 本地 faster-whisper）
+│   ├── validate_notes.py          # 零 Token 确定性质量校验（LaTeX 语法、防误插拼图、帧对齐与覆盖率提醒）
 │   ├── render_notes.py            # 结构化 JSON -> 原生 .docx (真上下标) + .pdf (带书签大纲) + 可选 .md
 │   ├── mcp_server.py              # 零依赖标准 MCP Server（含分P列表与长字幕分页读取工具）
 │   ├── auto_note.py               # 独立一键成稿 CLI（预置 DeepSeek / GLM / 千问 / 豆包 / Kimi / OpenAI / Gemini）

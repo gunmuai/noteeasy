@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import build_video_cache_key, configure_stdio_utf8, get_job_cache_dir
+from common import build_video_cache_key, configure_stdio_utf8, get_job_cache_dir, parse_time_range
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
@@ -29,6 +29,7 @@ def main() -> int:
     parser.add_argument("--url", required=True, help="Online lecture video URL (Bilibili, YouTube, MOOC)")
     parser.add_argument("--stream-url", help="Optional direct .m3u8/.mp4 override for SPA MOOCs")
     parser.add_argument("--page", type=int, help="1-based episode index (?p=N)")
+    parser.add_argument("--range", dest="time_range", help="Optional lecture slice (e.g. '10:00-25:00')")
     parser.add_argument("--title", help="Optional custom title")
     parser.add_argument("--out-dir", help="Optional custom work dir (defaults to deterministic video cache dir)")
     parser.add_argument("--timestamps", help="Optional explicit comma-separated timestamps")
@@ -39,9 +40,14 @@ def main() -> int:
     parser.add_argument("--force-refresh", action="store_true", help="Ignore existing cache and re-probe/re-extract")
     args = parser.parse_args()
 
-    job_dir = Path(args.out_dir).resolve() if args.out_dir else get_job_cache_dir(args.url, page=args.page)
+    parsed_range = parse_time_range(args.time_range)
+    job_dir = (
+        Path(args.out_dir).resolve()
+        if args.out_dir
+        else get_job_cache_dir(args.url, page=args.page, time_range=parsed_range)
+    )
     job_dir.mkdir(parents=True, exist_ok=True)
-    cache_key = build_video_cache_key(args.url, page=args.page)
+    cache_key = build_video_cache_key(args.url, page=args.page, time_range=parsed_range)
 
     # Stage 1: Probe (with smart cache reuse & stream TTL refresh)
     probe_cmd = [sys.executable, str(SCRIPTS_DIR / "probe_video.py"), "--url", args.url, "--out-dir", str(job_dir)]
@@ -49,6 +55,8 @@ def main() -> int:
         probe_cmd.extend(["--stream-url", args.stream_url])
     if args.page is not None:
         probe_cmd.extend(["--page", str(args.page)])
+    if args.time_range:
+        probe_cmd.extend(["--range", args.time_range])
     if args.title:
         probe_cmd.extend(["--title", args.title])
     if args.auto_asr:
@@ -84,6 +92,8 @@ def main() -> int:
         ext_cmd.extend(["--timestamps", args.timestamps])
     elif not probe_data.get("candidate_timestamps"):
         ext_cmd.append("--discover")
+    if args.time_range:
+        ext_cmd.extend(["--range", args.time_range])
     if args.ocr:
         ext_cmd.append("--ocr")
     if args.vision_provider:

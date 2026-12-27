@@ -44,9 +44,11 @@ from common import (
     configure_stdio_utf8,
     find_chromium_browser,
     format_timestamp,
+    get_default_output_dir,
     get_logger,
     safe_slug,
 )
+from validate_notes import validate_payload
 
 _LOG = get_logger("noteeasy.render")
 
@@ -1790,9 +1792,17 @@ def main() -> int:
     configure_stdio_utf8()
     parser = argparse.ArgumentParser(description="Render NoteEasy JSON payload into .docx and .pdf")
     parser.add_argument("--input", required=True, help="Path to note_payload.json")
-    parser.add_argument("--out-dir", required=True, help="Directory for output .docx and .pdf")
+    parser.add_argument(
+        "--out-dir",
+        help="Directory for output .docx and .pdf (defaults to NOTEEASY_OUTPUT_DIR / noteeasy.local.json / ./output)",
+    )
     parser.add_argument("--basename", help="Custom output filename stem (without extension)")
     parser.add_argument("--no-quiz", action="store_true", help="Omit end-of-note self-test quiz (ultra-compact mode)")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Abort rendering if pre-render note validation finds hard errors (missing images, broken LaTeX)",
+    )
     parser.add_argument(
         "--with-md",
         action="store_true",
@@ -1811,10 +1821,20 @@ def main() -> int:
     args = parser.parse_args()
 
     in_path = Path(args.input).resolve()
-    payload = json.loads(in_path.read_text(encoding="utf-8"))
+    payload = json.loads(in_path.read_text(encoding="utf-8-sig"))
     base_dir = in_path.parent
 
-    out_dir = Path(args.out_dir).resolve()
+    # Automatic lightweight pre-render quality & alignment validation (0 LLM tokens!)
+    probe_cand = base_dir / "probe.json"
+    man_cand = base_dir / "frames_manifest.json"
+    probe_ctx = json.loads(probe_cand.read_text(encoding="utf-8-sig")) if probe_cand.is_file() else None
+    man_ctx = json.loads(man_cand.read_text(encoding="utf-8-sig")) if man_cand.is_file() else None
+    validation = validate_payload(payload, base_dir=base_dir, probe_data=probe_ctx, manifest_data=man_ctx)
+    if args.strict and not validation["ok"]:
+        print(json.dumps({"ok": False, "error": "VALIDATION_FAILED", "validation": validation}, ensure_ascii=False, indent=2))
+        return 2
+
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else get_default_output_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     stem = safe_slug(args.basename or payload.get("title") or "noteeasy_notes")
@@ -1850,7 +1870,9 @@ def main() -> int:
         build_markdown(payload, md_out, base_dir=base_dir, include_quiz=include_quiz)
 
     # 2. Build PDF (.pdf) via 3-tier cascade
-    warnings: list[str] = list(LOCAL_CONFIG_WARNINGS)
+    warnings: list[str] = list(LOCAL_CONFIG_WARNINGS) + list(validation.get("warnings") or [])
+    for v_err in validation.get("errors") or []:
+        warnings.append(f"[校验提醒] {v_err}")
     html_str = build_print_html(payload, base_dir=base_dir, include_quiz=include_quiz)
     pdf_channel = None
     browser = find_chromium_browser()
@@ -1896,6 +1918,7 @@ def main() -> int:
         "md_path": str(md_out) if (args.with_md and md_out.is_file()) else None,
         "preview_sheet_path": preview_sheet_path,
         "preview_images": preview_images,
+        "validation": validation,
         "warnings": warnings,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))

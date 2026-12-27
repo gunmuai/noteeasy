@@ -29,6 +29,7 @@ from common import (
     configure_stdio_utf8,
     default_headers_for_url,
     detect_platform,
+    emit_progress,
     find_chromium_browser,
     find_ffmpeg,
     format_ffmpeg_headers,
@@ -37,6 +38,7 @@ from common import (
     get_job_cache_dir,
     get_logger,
     is_stream_url_fresh,
+    parse_time_range,
     safe_slug,
 )
 
@@ -711,6 +713,11 @@ def main() -> int:
     parser.add_argument("--referer", help="Optional custom HTTP Referer header")
     parser.add_argument("--page", type=int, help="1-based episode/part number for multi-part videos (?p=N)")
     parser.add_argument(
+        "--range",
+        dest="time_range",
+        help="Optional lecture time slice to process (e.g. '10:00-25:00' or '600-1500')",
+    )
+    parser.add_argument(
         "--list-pages",
         action="store_true",
         help="List all episodes/parts of a Bilibili multi-part video or YouTube playlist and exit",
@@ -774,9 +781,15 @@ def main() -> int:
         if qs.get("p", "").isdigit():
             page_num = int(qs["p"])
 
-    out_dir = Path(args.out_dir).resolve() if args.out_dir else get_job_cache_dir(primary_url, page=page_num)
+    parsed_range = parse_time_range(args.time_range)
+    out_dir = (
+        Path(args.out_dir).resolve()
+        if args.out_dir
+        else get_job_cache_dir(primary_url, page=page_num, time_range=parsed_range)
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    cache_key = build_video_cache_key(primary_url, page=page_num)
+    cache_key = build_video_cache_key(primary_url, page=page_num, time_range=parsed_range)
+    emit_progress("probe", 0, 1, f"开始解析 {cache_key}")
 
     # Staged Cache Checkpoint Check:
     # 1) If cached probe.json has a still-fresh signed stream_url, return instantaneously (<0.02s).
@@ -997,6 +1010,17 @@ def main() -> int:
         except Exception as exc:
             warnings.append(f"自动语音转写失败，回退视觉抽帧模式: {exc}")
 
+    # Apply --range START-END slice to transcript and chapters so long lectures stay tightly scoped
+    if parsed_range:
+        r_start, r_end = parsed_range
+        if duration_sec > 0:
+            r_end = min(r_end, duration_sec)
+            parsed_range = (r_start, r_end)
+        if transcript:
+            transcript = [s for s in transcript if r_start <= s["start"] <= r_end]
+        if chapters:
+            chapters = [c for c in chapters if c["end_time"] >= r_start and c["start_time"] <= r_end]
+
     transcript_path: str | None = None
     transcript_digest_path: str | None = None
     if transcript:
@@ -1012,15 +1036,19 @@ def main() -> int:
             transcript_digest_path = str(d_file)
 
     candidates = suggest_candidate_timestamps(duration_sec, chapters, transcript)
+    if parsed_range:
+        candidates = [c for c in candidates if parsed_range[0] <= c["timestamp_sec"] <= parsed_range[1]]
     for c in candidates:
         c["jump_url"] = build_jump_url(webpage_url, c["timestamp_sec"])
 
+    emit_progress("probe", 1, 1, f"完成 ({title[:28]})")
     is_hls_proto = "m3u8" in (stream_meta.get("protocol") or "").lower() or ".m3u8" in (stream_url or "").lower()
     result = {
         "ok": True,
         "cache_key": cache_key,
         "cache_hit": cache_hit_status,
         "probed_at": int(time.time()),
+        "time_range": list(parsed_range) if parsed_range else None,
         "title": title,
         "slug": safe_slug(title),
         "platform": platform_kind,

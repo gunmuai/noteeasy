@@ -38,6 +38,7 @@ TOOLS_SCHEMA = [
             "properties": {
                 "url": {"type": "string", "description": "Online lecture URL (Bilibili, YouTube, MOOC)."},
                 "page": {"type": "integer", "description": "Optional 1-based episode number (?p=N)."},
+                "time_range": {"type": "string", "description": "Optional lecture slice (e.g. '10:00-25:00') to avoid processing an entire 2-hour video."},
                 "stream_url": {"type": "string", "description": "Optional direct .m3u8/.mp4 override."},
                 "max_keep": {"type": "integer", "description": "Max distinct keyframes to keep (default 10).", "default": 10},
                 "enable_ocr": {
@@ -172,7 +173,7 @@ TOOLS_SCHEMA = [
                     "type": "object",
                     "description": "Alternatively pass the structured note payload JSON object directly (will be saved to out_dir/note_payload.json).",
                 },
-                "out_dir": {"type": "string", "description": "Output directory for the final .docx and .pdf files."},
+                "out_dir": {"type": "string", "description": "Optional output directory (defaults to configured NOTEEASY_OUTPUT_DIR / noteeasy.local.json)."},
                 "basename": {"type": "string", "description": "Optional output filename stem without extension."},
                 "no_quiz": {"type": "boolean", "description": "Omit end-of-note self-test quiz if true.", "default": False},
                 "with_markdown": {
@@ -181,7 +182,20 @@ TOOLS_SCHEMA = [
                     "default": False,
                 },
             },
-            "required": ["out_dir"],
+        },
+    },
+    {
+        "name": "noteeasy_validate_notes",
+        "description": (
+            "Zero-token deterministic quality checker: validates LaTeX syntax, verifies frame file existence "
+            "(blocks accidental contact_sheet embedding), checks frame-section timestamp alignment, and warns on large uncovered lecture gaps."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "payload_json_path": {"type": "string", "description": "Path to note_payload.json to validate."}
+            },
+            "required": ["payload_json_path"],
         },
     },
 ]
@@ -216,6 +230,8 @@ def dispatch_tool_call(name: str, arguments: dict) -> tuple[bool, str]:
             flags = ["--url", arguments["url"]]
             if arguments.get("page") is not None:
                 flags.extend(["--page", str(arguments["page"])])
+            if arguments.get("time_range"):
+                flags.extend(["--range", str(arguments["time_range"])])
             if arguments.get("stream_url"):
                 flags.extend(["--stream-url", arguments["stream_url"]])
             if arguments.get("max_keep"):
@@ -251,6 +267,8 @@ def dispatch_tool_call(name: str, arguments: dict) -> tuple[bool, str]:
                 flags.extend(["--stream-url", arguments["stream_url"]])
             if arguments.get("page") is not None:
                 flags.extend(["--page", str(arguments["page"])])
+            if arguments.get("time_range"):
+                flags.extend(["--range", str(arguments["time_range"])])
             if arguments.get("title"):
                 flags.extend(["--title", arguments["title"]])
             if arguments.get("auto_asr"):
@@ -303,7 +321,10 @@ def dispatch_tool_call(name: str, arguments: dict) -> tuple[bool, str]:
             return True, json.dumps(res, ensure_ascii=False, indent=2)
 
         if name == "noteeasy_render_notes":
-            out_dir = Path(arguments["out_dir"]).resolve()
+            sys.path.insert(0, str(SCRIPTS_DIR))
+            from common import get_default_output_dir
+
+            out_dir = Path(arguments["out_dir"]).resolve() if arguments.get("out_dir") else get_default_output_dir()
             out_dir.mkdir(parents=True, exist_ok=True)
             payload_path = arguments.get("payload_json_path")
             if not payload_path and arguments.get("payload_object"):
@@ -324,6 +345,10 @@ def dispatch_tool_call(name: str, arguments: dict) -> tuple[bool, str]:
                 flags.append("--with-md")
             res = _run_script("render_notes.py", flags, timeout_sec=120)
             return bool(res.get("ok", True)), json.dumps(res, ensure_ascii=False, indent=2)
+
+        if name == "noteeasy_validate_notes":
+            res = _run_script("validate_notes.py", ["--input", str(Path(arguments["payload_json_path"]).resolve())], timeout_sec=30)
+            return bool(res.get("ok", False)), json.dumps(res, ensure_ascii=False, indent=2)
 
         return False, f"Unknown tool: {name}"
     except Exception as exc:
