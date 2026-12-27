@@ -121,11 +121,18 @@ python scripts/auth_bilibili.py
 
 ### 在 AI Agent 中直接对话使用（推荐）
 
-直接把视频链接发给你的 Agent 即可，例如：
+安装好 Skill 后，直接在对话框发送**「触发词 + 视频链接」**即可全自动生成 `.docx` 与 `.pdf` 双格式笔记：
 
-- `帮我用 noteeasy 把这节高数网课做成期末复习笔记（Word 和 PDF）：https://www.bilibili.com/video/BV1...`
-- `用 noteeasy 提取这个 YouTube 算法教程的核心考点和板书截图，生成精简版笔记：https://www.youtube.com/watch?v=...`
-- `把这节学校慕课做成考前知识脉络 + 重点图文笔记：<课程链接>`
+- **最简推荐发法**：
+  - `帮我做成笔记：https://www.bilibili.com/video/BV1...`
+  - `noteeasy https://www.youtube.com/watch?v=...`
+- **顺手附加个性化要求**：
+  - `做成期末复习笔记：<视频链接>`
+  - `做成极简版笔记，不要自测题：<视频链接>`
+  - `帮我把这节学校慕课的第 3 集做成重点图文笔记：<课程链接>`
+
+> **💡 为什么建议顺手带上“做笔记 / 期末复习 / noteeasy”？**
+> 如果只发送一条光秃秃的网址、没有任何文字说明，AI 可能会先追问你“是要在浏览器中打开它，还是要总结网页？”。只要附带 **“做笔记”、“期末复习”** 或 **`noteeasy`** 任意一个词，Agent 就会 100% 自动唤醒本 Skill，一口气跑完 **探流 → HTTP Range 秒级抽帧 → 读图提炼 → 同步输出 `.docx` + `.pdf`**。
 
 ### 在 Cherry Studio / Chatbox / Cline / Cursor 中作为 MCP 服务使用（适配 DeepSeek & GLM）
 
