@@ -15,13 +15,13 @@
   - **B站网课（Bilibili）**：支持单集、分P（`?p=N`）、合集，内置 `auth_bilibili.py` 官方二维码扫码会话缓存（突破 Windows 新版浏览器 Cookie `v20` 加密锁，一键解锁 **1080P 高清板书 + 官方 AI 字幕 `ai-zh`**），同时支持免登录访客降级运行。
   - **YouTube 课程**：自动优选 `avc1`（H.264）流加速单帧解码，提取章节（Chapters）并清洗自动滚动字幕重叠行。
   - **学校慕课（MOOC）**：支持 `.m3u8` / `.mp4` 直连与网页媒体流嗅探，配合宿主 Agent 浏览器工具可无缝衔接中国大学MOOC、学堂在线、超星及校内统一认证录播页。
-- **智能画面清洗与无字幕兜底**：
-  - 64 位 **dHash 感知哈希去重**（同一页板书多次停留时自动保留书写更完整、清晰度更高的一帧）；
-  - 自动剔除黑屏、纯白闪屏与低对比度转场帧，自动裁除四周纯黑边（Letterbox Auto-Crop）；
-  - 无字幕网课自动切换 `--discover` 稀疏探测翻页点，并支持按需拉取 32kbps 极小音频切片辅助理解。
-- **克制、高密度、零废话的双格式文档（`.docx` + `.pdf`）**：
+- **智能画面清洗、防讲师遮挡与无字幕双保险**：
+  - **单连接微距连拍防遮挡（`--smart-burst`）**：针对定点时间戳自动在同一次 HTTP Range 连接内连采 3 秒微距候选帧，按边缘锐度选出老师未挡黑板、板书动画最完整的最佳帧；
+  - 64 位 **dHash 感知哈希去重**（同一页板书多次停留时自动保留书写更完整的一帧）+ 自动剔除黑屏转场 + **黑边自动裁切（Letterbox Auto-Crop）**；
+  - **无字幕双兜底**：既支持 `--discover` 稀疏探测翻页点，也内置 `transcribe_helper.py`（`--auto-asr`）仅拉取极小低码率音频流进行远程语音转写（支持 SiliconFlow 免费 `SenseVoiceSmall` / Whisper API / 本地离线 `faster-whisper`），纯口播无板书课也不漏重点。
+- **克制、高密度、零废话的多格式文档（`.docx` + `.pdf` + 可选 `.md`）**：
   - **拒绝 AI 车轱辘话复读**：顶部只保留半页以内的**考前知识脉络**（层级树骨架），正文直奔图文核心考点、三线对比表、公式/代码块与克制的重点/易错提示框，文末附精炼自测题。
-  - **双通道高保真渲染**：`python-docx` 原生生成可编辑 Word（中英双字体绑定、可点击回跳原片秒数的超链接、防断页控制）；独立 HTML5+CSS（内置离线 LaTeX 分式/上下标数学公式排版）驱动本地 Chromium/Edge/Chrome Headless 直出矢量 PDF（无浏览器时自动降级 Office COM 或 PyMuPDF 兜底）。
+  - **细节拉满的双通道渲染**：`python-docx` 原生生成可编辑 Word（中英双字体、**公式原生真上下标**、可点击回跳原片秒数的超链接）；独立 HTML5+CSS 驱动本地 Chromium Headless 直出矢量 PDF，并自动注入 **PDF 侧边栏章节书签大纲（GoodNotes / 平板阅读器一键跳章节）+ 页脚页码**；支持 `--with-md` 同步导出 Obsidian / Notion 友好 Markdown。
 - **全生态主流大模型与全客户端通吃**：
   - **多模态与纯文本模型双兼容**：不仅支持 Gemini、Claude、GPT-4o、智谱 `GLM-4V`、通义 `Qwen2.5-VL`、豆包视觉版、Kimi 多模态直接看图，还专为 **`DeepSeek-V3 / DeepSeek-R1`** 等纯文本模型内置了 **RapidOCR 本地离线识图兜底** 与 **“轻量视觉模型 + DeepSeek”双模型协同**；
   - **三种接入方式**：① 标准 `SKILL.md`（Antigravity / Claude Code / Cursor / Cline / Roo Code / Trae）；② 标准 **`mcp_server.py`**（Cherry Studio / Chatbox / Dify / Claude Desktop 等任意 MCP 客户端）；③ 独立 **`auto_note.py` CLI**（直连国内外主流模型 API 一条命令成稿）。
@@ -104,6 +104,9 @@ git clone https://github.com/llldddyyy1119/noteeasy.git .agents/skills/noteeasy
 ```bash
 pip install -r requirements.txt
 python scripts/doctor.py
+
+# 一键安装到全局 Agent Skills 目录并输出当前机器的 MCP 配置 JSON
+python scripts/install_skill.py --target antigravity --print-mcp
 ```
 
 > Windows 终端推荐使用 `py -m pip install -r requirements.txt` 与 `py scripts/doctor.py`。
@@ -199,16 +202,20 @@ noteeasy/
 │   ├── doctor.py                  # 环境、PDF 通道与离线 OCR 引擎一键自检脚本
 │   ├── auth_bilibili.py           # B站官方 Web 二维码扫码会话助手（解锁 1080P + AI 字幕）
 │   ├── probe_video.py             # B站 / YouTube / 慕课流解析与字幕清洗提取器
-│   ├── extract_frames.py          # FFmpeg HTTP Range / HLS 远程并发抽帧、dHash 去重、黑边裁切与 --ocr
+│   ├── extract_frames.py          # FFmpeg HTTP Range / HLS 远程并发抽帧、防遮挡微距择优、dHash 去重与 --ocr
 │   ├── ocr_helper.py              # 三级关键帧识字引擎（可选视觉 VLM -> 离线 RapidOCR -> 系统原生 OCR）
-│   ├── render_notes.py            # 结构化 JSON -> 原生 .docx + 印刷级 .pdf 双通道渲染器
-│   ├── mcp_server.py              # 零依赖标准 MCP Server（适配 Cherry Studio / Cline / Cursor 等）
-│   └── auto_note.py               # 独立一键成稿 CLI（预置 DeepSeek / GLM / 千问 / 豆包 / Kimi / OpenAI / Gemini）
+│   ├── transcribe_helper.py       # 远程极小音频流语音转写兜底（SenseVoice / Whisper / 本地 faster-whisper）
+│   ├── render_notes.py            # 结构化 JSON -> 原生 .docx (真上下标) + .pdf (带书签大纲) + 可选 .md
+│   ├── mcp_server.py              # 零依赖标准 MCP Server（含分P列表与长字幕分页读取工具）
+│   ├── auto_note.py               # 独立一键成稿 CLI（预置 DeepSeek / GLM / 千问 / 豆包 / Kimi / OpenAI / Gemini）
+│   └── install_skill.py           # 跨平台全局 Skill 一键安装与 MCP 配置生成器
 ├── references/
 │   ├── note-schema.md             # 笔记 JSON Schema 与反冗余高密度写作规范
 │   └── platform-playbook.md       # 三大视频平台适配细节与排障手册
-└── examples/
-    └── sample_note_payload.json   # 算法课精编笔记示例数据
+├── examples/
+│   └── sample_note_payload.json   # 算法课精编笔记示例数据
+└── tests/
+    └── test_core.py               # 核心流水线自动化回归测试套件
 ```
 
 ---

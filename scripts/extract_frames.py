@@ -132,11 +132,15 @@ def fetch_remote_frame(
     timeout_sec: int = 25,
     retries: int = 1,
     max_width: int = 1920,
+    smart_burst: bool = False,
 ) -> dict:
-    """Pull a single HD frame at timestamp_sec using FFmpeg HTTP Range or HLS segment seek."""
+    """Pull a single HD frame (or a 3-frame single-connection micro-burst to avoid transient lecturer occlusion)."""
     is_http = stream_url.startswith(("http://", "https://"))
     is_hls = ".m3u8" in stream_url.lower()
     hdr_str = format_ffmpeg_headers(headers)
+
+    burst_count = 3 if smart_burst else 1
+    burst_pattern = str(out_file.with_name(f"{out_file.stem}_b%02d{out_file.suffix}"))
 
     cmd = [
         ffmpeg_bin,
@@ -161,19 +165,12 @@ def fetch_remote_frame(
     if hdr_str and is_http:
         cmd.extend(["-headers", hdr_str])
 
-    cmd.extend(
-        [
-            "-ss",
-            f"{max(0.0, timestamp_sec):.3f}",
-            "-i",
-            stream_url,
-            "-frames:v",
-            "1",
-            "-q:v",
-            "2",
-            str(out_file),
-        ]
-    )
+    cmd.extend(["-ss", f"{max(0.0, timestamp_sec):.3f}", "-i", stream_url])
+    if burst_count > 1:
+        # Grab 3 frames across a ~3s window in ONE single HTTP Range stream connection
+        cmd.extend(["-vf", "fps=1", "-frames:v", str(burst_count), "-q:v", "2", burst_pattern])
+    else:
+        cmd.extend(["-frames:v", "1", "-q:v", "2", str(out_file)])
 
     last_err = ""
     t0 = time.perf_counter()
@@ -187,39 +184,68 @@ def fetch_remote_frame(
                 errors="replace",
                 timeout=timeout_sec,
             )
-            if proc.returncode == 0 and out_file.is_file() and out_file.stat().st_size > 512:
+            candidates = (
+                sorted(out_file.parent.glob(f"{out_file.stem}_b*{out_file.suffix}"))
+                if burst_count > 1
+                else ([out_file] if out_file.is_file() else [])
+            )
+            valid_files = [f for f in candidates if f.is_file() and f.stat().st_size > 512]
+
+            if proc.returncode == 0 and valid_files:
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                with Image.open(out_file) as im:
-                    im.load()
-                    cropped, did_crop = auto_crop_black_bars(im)
-                    if cropped.width > max_width:
-                        new_h = int(round(cropped.height * (max_width / cropped.width)))
-                        cropped = cropped.resize((max_width, new_h), Image.Resampling.LANCZOS)
-                    quality = analyze_frame_quality(cropped)
-                    dhash_val = compute_dhash(cropped)
-                    if did_crop or cropped.size != im.size:
-                        cropped.save(out_file, quality=92, optimize=True)
-                    final_w, final_h = cropped.size
+                best_meta = None
+                best_img = None
+                best_offset = 0.0
+
+                for b_idx, cand_path in enumerate(valid_files):
+                    with Image.open(cand_path) as im:
+                        im.load()
+                        cropped, did_crop = auto_crop_black_bars(im)
+                        if cropped.width > max_width:
+                            new_h = int(round(cropped.height * (max_width / cropped.width)))
+                            cropped = cropped.resize((max_width, new_h), Image.Resampling.LANCZOS)
+                        quality = analyze_frame_quality(cropped)
+                        score = (100000.0 if quality["valid"] else 0.0) + quality["sharpness"]
+                        if best_meta is None or score > best_meta["_score"]:
+                            best_meta = {"_score": score, "did_crop": did_crop, "quality": quality}
+                            best_img = cropped.copy()
+                            best_offset = float(b_idx)
+
+                # Cleanup temporary burst files and persist winning frame to out_file
+                for cand_path in candidates:
+                    if cand_path != out_file and cand_path.is_file():
+                        _safe_unlink(str(cand_path))
+
+                assert best_img is not None and best_meta is not None
+                best_img.save(out_file, quality=92, optimize=True)
+                dhash_val = compute_dhash(best_img)
+                final_w, final_h = best_img.size
+                chosen_ts = round(timestamp_sec + best_offset, 2)
 
                 return {
                     "ok": True,
-                    "timestamp_sec": round(timestamp_sec, 2),
-                    "timestamp_label": format_timestamp(timestamp_sec),
+                    "timestamp_sec": chosen_ts,
+                    "timestamp_label": format_timestamp(chosen_ts),
                     "image_path": str(out_file.resolve()),
                     "file_size_kb": round(out_file.stat().st_size / 1024.0, 1),
                     "width": final_w,
                     "height": final_h,
-                    "auto_cropped": did_crop,
+                    "auto_cropped": best_meta["did_crop"],
+                    "smart_burst_candidates": len(valid_files),
                     "elapsed_ms": elapsed_ms,
                     "dhash": f"{dhash_val:016x}",
                     "_dhash_int": dhash_val,
-                    **quality,
+                    **best_meta["quality"],
                 }
             last_err = (proc.stderr or "").strip() or f"exit_code={proc.returncode}"
         except subprocess.TimeoutExpired:
             last_err = f"timeout_after_{timeout_sec}s"
         except Exception as exc:
             last_err = str(exc)
+        finally:
+            if burst_count > 1:
+                for leftover in out_file.parent.glob(f"{out_file.stem}_b*{out_file.suffix}"):
+                    _safe_unlink(str(leftover))
         if attempt < retries:
             time.sleep(0.8)
 
@@ -405,6 +431,12 @@ def main() -> int:
         help="64-bit dHash Hamming distance threshold for duplicate slide removal (-1 to disable dedup)",
     )
     parser.add_argument("--no-dedup", action="store_true", help="Keep all valid requested timestamps without dHash dedup")
+    parser.add_argument(
+        "--smart-burst",
+        action="store_true",
+        help="Grab 3 micro-burst frames over 3s in one Range connection to avoid lecturer occlusion (auto-enabled on targeted timestamps)",
+    )
+    parser.add_argument("--no-smart-burst", action="store_true", help="Disable 3-frame micro-burst selection")
     parser.add_argument("--workers", type=int, default=3, help="Concurrent FFmpeg Range requests (default 3)")
     parser.add_argument("--timeout", type=int, default=25, help="Per-frame network timeout in seconds")
     parser.add_argument(
@@ -486,6 +518,8 @@ def main() -> int:
     raw_results: list[dict] = []
     workers = max(1, min(args.workers, 6, len(unique_ts) or 1))
 
+    use_burst = bool(args.smart_burst or (mode_used == "targeted" and not args.no_smart_burst))
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         future_map = {}
         for idx, ts in enumerate(unique_ts):
@@ -499,6 +533,9 @@ def main() -> int:
                 ts,
                 fpath,
                 args.timeout,
+                1,
+                1920,
+                use_burst,
             )
             future_map[fut] = ts
 

@@ -21,7 +21,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 
 SERVER_INFO = {
     "name": "noteeasy-mcp",
-    "version": "1.1.0",
+    "version": "1.2.0",
 }
 
 TOOLS_SCHEMA = [
@@ -43,10 +43,25 @@ TOOLS_SCHEMA = [
         },
     },
     {
+        "name": "noteeasy_list_episodes",
+        "description": (
+            "List all episodes/parts (P1..Pn) of a multi-part Bilibili course video or YouTube lecture playlist "
+            "with titles, durations, and URLs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Multi-part Bilibili video URL or YouTube playlist URL."}
+            },
+            "required": ["url"],
+        },
+    },
+    {
         "name": "noteeasy_probe_video",
         "description": (
             "Step 1 of NoteEasy: Probe an online lecture URL (Bilibili, YouTube, university MOOC, or .mp4/.m3u8), "
-            "resolve anti-hotlink headers and direct stream URL without downloading the video, and extract chapters & subtitles."
+            "resolve anti-hotlink headers and direct stream URL without downloading the video, and extract chapters & subtitles "
+            "(with optional --auto-asr speech-to-text fallback when subtitles are absent)."
         ),
         "inputSchema": {
             "type": "object",
@@ -56,8 +71,29 @@ TOOLS_SCHEMA = [
                 "stream_url": {"type": "string", "description": "Optional direct .m3u8 / .mp4 stream URL override."},
                 "page": {"type": "integer", "description": "Optional 1-based episode index for multi-part Bilibili videos (?p=N)."},
                 "title": {"type": "string", "description": "Optional custom lecture title."},
+                "auto_asr": {
+                    "type": "boolean",
+                    "description": "Automatically run remote audio speech-to-text if video has no subtitles.",
+                    "default": False,
+                },
             },
             "required": ["url", "out_dir"],
+        },
+    },
+    {
+        "name": "noteeasy_read_transcript",
+        "description": (
+            "Paginate through long lecture transcripts (e.g. 2-hour exam cram sessions) in MCP chat clients "
+            "that do not have direct local file-reading tools."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "transcript_path": {"type": "string", "description": "Path to transcript.txt returned by noteeasy_probe_video."},
+                "start_line": {"type": "integer", "description": "1-based starting line number (default 1).", "default": 1},
+                "max_lines": {"type": "integer", "description": "Maximum lines to return in this page (default 250).", "default": 250},
+            },
+            "required": ["transcript_path"],
         },
     },
     {
@@ -113,6 +149,11 @@ TOOLS_SCHEMA = [
                 "out_dir": {"type": "string", "description": "Output directory for the final .docx and .pdf files."},
                 "basename": {"type": "string", "description": "Optional output filename stem without extension."},
                 "no_quiz": {"type": "boolean", "description": "Omit end-of-note self-test quiz if true.", "default": False},
+                "with_markdown": {
+                    "type": "boolean",
+                    "description": "Also export Obsidian/Notion Markdown (.md) alongside .docx and .pdf.",
+                    "default": False,
+                },
             },
             "required": ["out_dir"],
         },
@@ -152,6 +193,10 @@ def dispatch_tool_call(name: str, arguments: dict) -> tuple[bool, str]:
             res = _run_script("doctor.py", flags, timeout_sec=120)
             return True, json.dumps(res, ensure_ascii=False, indent=2)
 
+        if name == "noteeasy_list_episodes":
+            res = _run_script("probe_video.py", ["--url", arguments["url"], "--list-pages"], timeout_sec=60)
+            return True, json.dumps(res, ensure_ascii=False, indent=2)
+
         if name == "noteeasy_probe_video":
             out_dir = Path(arguments["out_dir"]).resolve()
             flags = ["--url", arguments["url"], "--out-dir", str(out_dir)]
@@ -161,14 +206,34 @@ def dispatch_tool_call(name: str, arguments: dict) -> tuple[bool, str]:
                 flags.extend(["--page", str(arguments["page"])])
             if arguments.get("title"):
                 flags.extend(["--title", arguments["title"]])
-            res = _run_script("probe_video.py", flags, timeout_sec=90)
-            # Attach first 200 lines of transcript directly for convenience in MCP clients without file read tools
+            if arguments.get("auto_asr"):
+                flags.append("--auto-asr")
+            res = _run_script("probe_video.py", flags, timeout_sec=240)
             t_path = res.get("transcript_path")
             if t_path and Path(t_path).is_file():
                 lines = Path(t_path).read_text(encoding="utf-8", errors="replace").splitlines()
                 res["transcript_preview"] = "\n".join(lines[:250])
                 res["transcript_total_lines"] = len(lines)
+                res["has_more_transcript"] = len(lines) > 250
             return True, json.dumps(res, ensure_ascii=False, indent=2)
+
+        if name == "noteeasy_read_transcript":
+            t_file = Path(arguments["transcript_path"]).resolve()
+            if not t_file.is_file():
+                return False, f"Transcript file not found: {t_file}"
+            all_lines = t_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            start_idx = max(0, int(arguments.get("start_line", 1)) - 1)
+            count = max(1, min(1000, int(arguments.get("max_lines", 250))))
+            end_idx = min(len(all_lines), start_idx + count)
+            page_payload = {
+                "total_lines": len(all_lines),
+                "start_line": start_idx + 1,
+                "end_line": end_idx,
+                "has_more": end_idx < len(all_lines),
+                "next_start_line": (end_idx + 1) if end_idx < len(all_lines) else None,
+                "content": "\n".join(all_lines[start_idx:end_idx]),
+            }
+            return True, json.dumps(page_payload, ensure_ascii=False, indent=2)
 
         if name == "noteeasy_extract_frames":
             flags = [
@@ -208,6 +273,8 @@ def dispatch_tool_call(name: str, arguments: dict) -> tuple[bool, str]:
                 flags.extend(["--basename", str(arguments["basename"])])
             if arguments.get("no_quiz"):
                 flags.append("--no-quiz")
+            if arguments.get("with_markdown"):
+                flags.append("--with-md")
             res = _run_script("render_notes.py", flags, timeout_sec=120)
             return bool(res.get("ok", True)), json.dumps(res, ensure_ascii=False, indent=2)
 

@@ -20,6 +20,7 @@ from common import (
     get_bilibili_cookie_path,
 )
 from ocr_helper import detect_available_ocr_backends
+from transcribe_helper import detect_available_asr_backends
 
 REQUIRED_PACKAGES = [
     ("yt_dlp", "yt-dlp", True),
@@ -140,6 +141,7 @@ def run_diagnostics(auto_install: bool = False) -> dict:
         "ffmpeg": ffmpeg_info,
         "pdf_channels": pdf_channels,
         "ocr_backends": detect_available_ocr_backends(),
+        "asr_backends": detect_available_asr_backends(),
         "bilibili_session": check_bilibili_cookie(),
     }
 
@@ -165,6 +167,7 @@ def main() -> int:
         print(f"  HTTPS/Range: {'OK' if ff.get('https_protocol') else 'NO'}")
         print(f"  PDF Modes: {', '.join(report['pdf_channels']) or 'NONE'}")
         print(f"  OCR Modes: {', '.join(report['ocr_backends']) or 'NONE (vision LLM only)'}")
+        print(f"  ASR Modes: {', '.join(report['asr_backends']) or 'Optional (configure SILICONFLOW_API_KEY or install faster-whisper)'}")
         bili = report["bilibili_session"]
         bili_msg = (
             f"Cached ({bili['path']})"

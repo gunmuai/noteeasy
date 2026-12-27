@@ -468,6 +468,102 @@ def sniff_mooc_media_from_page(url: str, headers: dict[str, str], cookie_file: P
     return None, page_title
 
 
+def list_episodes_with_ytdlp(url: str, cookie_file: Path | None) -> dict:
+    """Quickly list all parts/episodes of a Bilibili multi-part video (?p=1..N) or YouTube playlist (<1s)."""
+    # Fast path for Bilibili BV multi-part courses: official view API returns exact part titles & durations in ~0.2s
+    bvid_match = re.search(r"(BV[0-9A-Za-z]{10})", url)
+    if bvid_match and detect_platform(url) == "bilibili":
+        bvid = bvid_match.group(1)
+        try:
+            api_url = f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
+            raw = _fetch_url_text(api_url, headers=default_headers_for_url(url), cookie_file=cookie_file)
+            payload = json.loads(raw)
+            data = payload.get("data") or {}
+            pages = data.get("pages") or []
+            if payload.get("code") == 0 and pages:
+                base_bili = f"https://www.bilibili.com/video/{bvid}"
+                episodes = []
+                for p_item in pages:
+                    p_idx = int(p_item.get("page") or (len(episodes) + 1))
+                    dur = float(p_item.get("duration") or 0.0)
+                    episodes.append(
+                        {
+                            "page": p_idx,
+                            "title": p_item.get("part") or f"P{p_idx}",
+                            "duration_sec": dur,
+                            "duration_label": format_timestamp(dur) if dur else "未知",
+                            "url": f"{base_bili}?p={p_idx}",
+                        }
+                    )
+                return {
+                    "ok": True,
+                    "is_multipart": len(episodes) > 1,
+                    "series_title": data.get("title") or bvid,
+                    "uploader": (data.get("owner") or {}).get("name") or "",
+                    "episode_count": len(episodes),
+                    "episodes": episodes,
+                }
+        except Exception:
+            pass
+
+    import yt_dlp
+
+    ydl_opts: dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "noplaylist": False,
+    }
+    if cookie_file and cookie_file.is_file():
+        ydl_opts["cookiefile"] = str(cookie_file)
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    entries_raw = info.get("entries") if isinstance(info, dict) else None
+    if not entries_raw:
+        dur = float((info or {}).get("duration") or 0.0)
+        return {
+            "ok": True,
+            "is_multipart": False,
+            "series_title": (info or {}).get("title") or "",
+            "episode_count": 1,
+            "episodes": [
+                {
+                    "page": 1,
+                    "title": (info or {}).get("title") or "",
+                    "duration_sec": dur,
+                    "duration_label": format_timestamp(dur) if dur else "未知",
+                    "url": (info or {}).get("webpage_url") or url,
+                }
+            ],
+        }
+
+    episodes: list[dict] = []
+    for idx, entry in enumerate(entries_raw, start=1):
+        if not entry:
+            continue
+        dur = float(entry.get("duration") or 0.0)
+        ep_url = entry.get("url") or entry.get("webpage_url") or f"{url.split('?')[0]}?p={idx}"
+        episodes.append(
+            {
+                "page": idx,
+                "title": entry.get("title") or f"P{idx}",
+                "duration_sec": dur,
+                "duration_label": format_timestamp(dur) if dur else "未知",
+                "url": ep_url,
+            }
+        )
+    return {
+        "ok": True,
+        "is_multipart": len(episodes) > 1,
+        "series_title": info.get("title") or "",
+        "episode_count": len(episodes),
+        "episodes": episodes,
+    }
+
+
 def extract_with_ytdlp(
     url: str,
     page_num: int | None,
@@ -539,6 +635,22 @@ def main() -> int:
     parser.add_argument("--title", help="Optional custom course title")
     parser.add_argument("--referer", help="Optional custom HTTP Referer header")
     parser.add_argument("--page", type=int, help="1-based episode/part number for multi-part videos (?p=N)")
+    parser.add_argument(
+        "--list-pages",
+        action="store_true",
+        help="List all episodes/parts of a Bilibili multi-part video or YouTube playlist and exit",
+    )
+    parser.add_argument(
+        "--auto-asr",
+        action="store_true",
+        help="When video has no subtitles, automatically stream compact audio and run speech-to-text (ASR)",
+    )
+    parser.add_argument(
+        "--asr-provider",
+        default="auto",
+        choices=["auto", "siliconflow", "groq", "openai", "local"],
+        help="ASR backend when --auto-asr is set (default: auto)",
+    )
     parser.add_argument("--cookies", help="Path to Netscape cookies.txt")
     parser.add_argument(
         "--cookies-from-browser",
@@ -550,24 +662,14 @@ def main() -> int:
         default="zh-Hans,zh-CN,zh,ai-zh,zh-TW,en,en-orig,en-US",
         help="Comma-separated subtitle language priority",
     )
-    parser.add_argument("--out-dir", required=True, help="Output working directory for probe.json & transcript.txt")
+    parser.add_argument("--out-dir", help="Output working directory for probe.json & transcript.txt")
     args = parser.parse_args()
 
     if not args.url and not args.stream_url:
         parser.error("Must provide --url or --stream-url")
 
-    out_dir = Path(args.out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     primary_url = args.url or args.stream_url
     platform_kind = detect_platform(primary_url)
-
-    # Auto-detect p=N from Bilibili URL if --page not explicitly passed
-    page_num = args.page
-    if page_num is None and args.url and platform_kind == "bilibili":
-        qs = dict(parse_qsl(urlparse(args.url).query))
-        if qs.get("p", "").isdigit():
-            page_num = int(qs["p"])
 
     # Auto-attach cached Bilibili QR session cookie if present
     cookie_file: Path | None = Path(args.cookies).resolve() if args.cookies else None
@@ -575,6 +677,28 @@ def main() -> int:
         auto_bili = get_bilibili_cookie_path()
         if auto_bili.is_file():
             cookie_file = auto_bili
+
+    if args.list_pages:
+        ep_report = list_episodes_with_ytdlp(primary_url, cookie_file=cookie_file)
+        if args.out_dir:
+            od = Path(args.out_dir).resolve()
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "episodes.json").write_text(json.dumps(ep_report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(ep_report, ensure_ascii=False, indent=2))
+        return 0
+
+    if not args.out_dir:
+        parser.error("--out-dir is required unless --list-pages is set")
+
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Auto-detect p=N from Bilibili URL if --page not explicitly passed
+    page_num = args.page
+    if page_num is None and args.url and platform_kind == "bilibili":
+        qs = dict(parse_qsl(urlparse(args.url).query))
+        if qs.get("p", "").isdigit():
+            page_num = int(qs["p"])
 
     base_headers = default_headers_for_url(primary_url, referer_override=args.referer)
     warnings: list[str] = []
@@ -732,6 +856,23 @@ def main() -> int:
             "height": ff_probe.get("height"),
             "vcodec": ff_probe.get("vcodec", "unknown"),
         }
+
+    if not transcript and args.auto_asr and (audio_stream_url or stream_url):
+        try:
+            from transcribe_helper import transcribe_remote_audio
+
+            asr_segs, asr_engine = transcribe_remote_audio(
+                audio_stream_url or stream_url,
+                headers=base_headers,
+                provider=args.asr_provider,
+            )
+            if asr_segs:
+                transcript = clean_and_merge_segments(asr_segs)
+                sub_meta = {"language": "auto", "source": asr_engine, "merged_count": len(transcript)}
+            else:
+                warnings.append("未检测到可用的 ASR 语音转写后端（可配置 SILICONFLOW_API_KEY 免费转写或安装 faster-whisper）。")
+        except Exception as exc:
+            warnings.append(f"自动语音转写失败，回退视觉抽帧模式: {exc}")
 
     transcript_path: str | None = None
     if transcript:

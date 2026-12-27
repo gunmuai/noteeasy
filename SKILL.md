@@ -37,6 +37,10 @@ py "<SKILL_DIR>/scripts/doctor.py" --install
 为当前任务建立一个干净的临时工作目录 `<WORK_DIR>`，运行：
 
 ```bash
+# 若用户发来的是多P网课合集且未指明第几集，可先秒级列出全部分P目录供选集或按需处理
+py "<SKILL_DIR>/scripts/probe_video.py" --url "<VIDEO_URL>" --list-pages
+
+# 解析目标视频（若遇到无字幕纯口播课且配置了语音转写后端，可加 --auto-asr 自动提取紧凑音频转写字幕）
 py "<SKILL_DIR>/scripts/probe_video.py" --url "<VIDEO_URL>" --out-dir "<WORK_DIR>"
 ```
 
@@ -98,7 +102,7 @@ py "<SKILL_DIR>/scripts/probe_video.py" --url "<VIDEO_URL>" --out-dir "<WORK_DIR
 
 ### 第 4 步：双通道渲染 Word + PDF 并做视觉验收（`render_notes.py`）
 
-运行双通道排版器，一次同步产出同名 `.docx` 与 `.pdf` 并导出页面预览图：
+运行双通道排版器，一次同步产出同名 `.docx`（带原生公式真上下标）与 `.pdf`（自动注入侧边栏章节书签大纲 + 页码页脚），如用户使用 Obsidian/Notion 还可追加 `--with-md` 同步产出 Markdown：
 
 ```bash
 py "<SKILL_DIR>/scripts/render_notes.py" --input "<WORK_DIR>/note_payload.json" --out-dir "<OUTPUT_DIR>" --render-preview

@@ -456,6 +456,36 @@ def add_hyperlink(
     paragraph._p.append(hyperlink)
 
 
+MATH_SUB_SUP_RE = re.compile(r"([_^])(?:\(([^()]+)\)|([A-Za-z0-9+\-]))")
+
+
+def append_math_runs_docx(
+    paragraph: docx.text.paragraph.Paragraph,
+    latex_expr: str,
+    size_pt: float = 10.5,
+    color: RGBColor = COLOR_INK,
+) -> None:
+    """Render readable math in Word with genuine native OpenXML subscript/superscript runs."""
+    readable = latex_to_readable_unicode(latex_expr)
+    pos = 0
+    for m in MATH_SUB_SUP_RE.finditer(readable):
+        if m.start() > pos:
+            r_base = paragraph.add_run(readable[pos : m.start()])
+            set_run_fonts(r_base, latin="Cambria Math", size_pt=size_pt, color=color, italic=True)
+        op = m.group(1)
+        script_txt = m.group(2) if m.group(2) is not None else m.group(3)
+        r_sc = paragraph.add_run(script_txt)
+        set_run_fonts(r_sc, latin="Cambria Math", size_pt=size_pt, color=color, italic=False)
+        if op == "^":
+            r_sc.font.superscript = True
+        else:
+            r_sc.font.subscript = True
+        pos = m.end()
+    if pos < len(readable):
+        r_tail = paragraph.add_run(readable[pos:])
+        set_run_fonts(r_tail, latin="Cambria Math", size_pt=size_pt, color=color, italic=True)
+
+
 def append_rich_runs(
     paragraph: docx.text.paragraph.Paragraph,
     text: str,
@@ -463,18 +493,18 @@ def append_rich_runs(
     base_color: RGBColor = COLOR_BODY,
 ) -> None:
     for kind, val in parse_inline_tokens(text):
+        if kind == "math":
+            append_math_runs_docx(paragraph, val, size_pt=size_pt, color=COLOR_INK)
+            continue
         r = paragraph.add_run()
         if kind == "bold":
             r.text = val
             set_run_fonts(r, size_pt=size_pt, color=COLOR_INK, bold=True)
         elif kind == "code":
             r.text = val
-            set_run_fonts(r, latin="Consolas", size_pt=size_pt - 0.5, color= RGBColor(0xB9, 0x1C, 0x1C))
+            set_run_fonts(r, latin="Consolas", size_pt=size_pt - 0.5, color=RGBColor(0xB9, 0x1C, 0x1C))
             shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="F1F5F9" w:val="clear"/>')
             r._r.get_or_add_rPr().append(shd)
-        elif kind == "math":
-            r.text = latex_to_readable_unicode(val)
-            set_run_fonts(r, latin="Cambria Math", size_pt=size_pt, color=COLOR_INK, italic=True)
         else:
             r.text = val
             set_run_fonts(r, size_pt=size_pt, color=base_color)
@@ -727,8 +757,7 @@ def build_docx(payload: dict, out_docx: Path, base_dir: Path, include_quiz: bool
             fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
             fp.paragraph_format.space_before = Pt(0)
             fp.paragraph_format.space_after = Pt(0)
-            fr = fp.add_run(latex_to_readable_unicode(str(formula)))
-            set_run_fonts(fr, latin="Cambria Math", size_pt=11.0, color=COLOR_INK, italic=True)
+            append_math_runs_docx(fp, str(formula), size_pt=11.0, color=COLOR_INK)
 
             sp = doc.add_paragraph()
             sp.paragraph_format.space_before = Pt(0)
@@ -1509,6 +1538,165 @@ def export_pdf_via_pymupdf(html_str: str, out_pdf: Path) -> bool:
         return False
 
 
+def enrich_pdf_bookmarks_and_footer(pdf_path: Path, payload: dict, include_quiz: bool = True) -> int:
+    """Inject clickable PDF sidebar outline bookmarks (TOC) and clean page number footers via PyMuPDF."""
+    try:
+        import pymupdf
+
+        heading_targets: list[str] = []
+        if payload.get("knowledge_map"):
+            heading_targets.append("考前知识脉络")
+        for idx, sec in enumerate(payload.get("sections") or [], start=1):
+            heading_targets.append(sec.get("title") or f"考点 {idx}")
+        if include_quiz and payload.get("quiz"):
+            heading_targets.append("考前快速自测")
+
+        tmp_out = pdf_path.with_suffix(".enriched.pdf")
+        with pymupdf.open(str(pdf_path)) as doc:
+            total_pages = len(doc)
+            toc: list[list] = []
+            cursor_page = 0
+
+            for h_title in heading_targets:
+                probe_key = h_title[:18].strip()
+                found_page = None
+                found_y = 36.0
+                for p_idx in range(cursor_page, total_pages):
+                    hits = doc[p_idx].search_for(probe_key)
+                    if hits:
+                        found_page = p_idx + 1
+                        found_y = max(18.0, float(hits[0].y0) - 8.0)
+                        cursor_page = p_idx
+                        break
+                if found_page is None:
+                    for p_idx in range(0, cursor_page):
+                        hits = doc[p_idx].search_for(probe_key)
+                        if hits:
+                            found_page = p_idx + 1
+                            found_y = max(18.0, float(hits[0].y0) - 8.0)
+                            break
+                if found_page is not None:
+                    toc.append([1, h_title, found_page, {"kind": pymupdf.LINK_GOTO, "to": pymupdf.Point(36, found_y)}])
+
+            if toc:
+                doc.set_toc(toc)
+
+            # Stamp clean centered page number footer on every page
+            for p_idx, page in enumerate(doc, start=1):
+                rect = page.rect
+                footer_box = pymupdf.Rect(36, rect.height - 28, rect.width - 36, rect.height - 10)
+                page.insert_textbox(
+                    footer_box,
+                    f"NoteEasy  ·  {p_idx} / {total_pages}",
+                    fontsize=8.2,
+                    fontname="helv",
+                    color=(0.55, 0.62, 0.71),
+                    align=pymupdf.TEXT_ALIGN_CENTER,
+                )
+
+            doc.save(str(tmp_out), garbage=3, deflate=True)
+
+        shutil.move(str(tmp_out), str(pdf_path))
+        return len(toc)
+    except Exception:
+        return 0
+
+
+def build_markdown(payload: dict, out_md: Path, base_dir: Path, include_quiz: bool = True) -> None:
+    """Export Obsidian / Notion friendly Markdown with standard LaTeX math and local keyframe links."""
+    title = payload.get("title") or "未命名课程笔记"
+    subtitle = payload.get("subtitle") or ""
+    meta = payload.get("meta") or {}
+    source_url = meta.get("source_url") or ""
+
+    lines: list[str] = [f"# {title}"]
+    if subtitle:
+        lines.append(f"> {subtitle}")
+    meta_parts = []
+    if meta.get("platform"):
+        meta_parts.append(f"**平台**：{meta['platform']}")
+    if meta.get("speaker"):
+        meta_parts.append(f"**主讲**：{meta['speaker']}")
+    if meta.get("duration"):
+        meta_parts.append(f"**时长**：{meta['duration']}")
+    if source_url:
+        meta_parts.append(f"[原视频链接]({source_url})")
+    if meta_parts:
+        lines.append("\n" + " | ".join(meta_parts) + "\n")
+
+    kmap = payload.get("knowledge_map") or []
+    if kmap:
+        lines.append("## 考前知识脉络\n")
+        for idx, entry in enumerate(kmap, start=1):
+            node = entry if isinstance(entry, str) else (entry.get("node") or entry.get("title") or "")
+            children = [] if isinstance(entry, str) else (entry.get("children") or [])
+            lines.append(f"{idx}. **{node}**")
+            for ch in children:
+                lines.append(f"   - {ch}")
+        lines.append("")
+
+    md_assets = out_md.parent / f"{out_md.stem}_assets"
+    fig_idx = 1
+    for s_idx, sec in enumerate(payload.get("sections") or [], start=1):
+        s_title = sec.get("title") or f"考点 {s_idx}"
+        ts_sec = sec.get("timestamp_sec")
+        ts_lbl = sec.get("timestamp_label") or (format_timestamp(float(ts_sec)) if ts_sec is not None else "")
+        j_url = sec.get("jump_url") or (build_jump_url(source_url, float(ts_sec)) if (source_url and ts_sec is not None) else "")
+        hdr_link = f" ([⏱ {ts_lbl}]({j_url}))" if (ts_lbl and j_url) else (f" (`{ts_lbl}`)" if ts_lbl else "")
+        lines.append(f"## {s_title}{hdr_link}\n")
+
+        for pt in sec.get("points") or []:
+            lines.append(f"- {pt}")
+        if sec.get("points"):
+            lines.append("")
+
+        for fm in sec.get("formulas") or []:
+            lines.append(f"$$\n{str(fm).strip().strip('$')}\n$$\n")
+
+        for cb in sec.get("code_blocks") or []:
+            code_txt = cb.get("code", "") if isinstance(cb, dict) else str(cb)
+            lang = cb.get("language", "") if isinstance(cb, dict) else ""
+            if code_txt.strip():
+                lines.append(f"```{lang}\n{code_txt.rstrip()}\n```\n")
+
+        tbl = sec.get("table")
+        if isinstance(tbl, dict) and tbl.get("headers") and tbl.get("rows"):
+            hdrs = [str(h) for h in tbl["headers"]]
+            lines.append("| " + " | ".join(hdrs) + " |")
+            lines.append("| " + " | ".join(["---"] * len(hdrs)) + " |")
+            for row in tbl["rows"]:
+                lines.append("| " + " | ".join(str(v) for v in row) + " |")
+            lines.append("")
+
+        for fr in sec.get("frames") or []:
+            img_p = resolve_image_path(fr.get("image_path", ""), base_dir)
+            if not img_p:
+                continue
+            md_assets.mkdir(parents=True, exist_ok=True)
+            copied = md_assets / f"fig_{fig_idx:02d}{img_p.suffix}"
+            shutil.copy2(img_p, copied)
+            cap = fr.get("caption") or f"图 {fig_idx}"
+            rel_img = f"./{md_assets.name}/{copied.name}"
+            lines.append(f"![{cap}]({rel_img})\n*{cap}*\n")
+            fig_idx += 1
+
+        callout = sec.get("callout")
+        if isinstance(callout, dict) and callout.get("text"):
+            kind = (callout.get("kind") or "exam_focus").lower()
+            alert = "WARNING" if kind == "pitfall" else ("TIP" if kind == "tip" else "IMPORTANT")
+            lbl = callout.get("title") or ("易错警示" if kind == "pitfall" else "必考重点")
+            lines.append(f"> [!{alert}] {lbl}\n> {callout['text']}\n")
+
+    if include_quiz and payload.get("quiz"):
+        lines.append("## 考前快速自测\n")
+        for qi, q_item in enumerate(payload["quiz"], start=1):
+            lines.append(f"**Q{qi}. {q_item.get('question', '')}**")
+            lines.append(f"- **解析**：{q_item.get('answer', '')}\n")
+
+    out_md.parent.mkdir(parents=True, exist_ok=True)
+    out_md.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+
 def render_pdf_previews(pdf_path: Path, preview_dir: Path, max_pages: int = 6) -> list[str]:
     """Render first N PDF pages to PNG images for visual QA inspection by the AI Agent."""
     try:
@@ -1535,6 +1723,11 @@ def main() -> int:
     parser.add_argument("--basename", help="Custom output filename stem (without extension)")
     parser.add_argument("--no-quiz", action="store_true", help="Omit end-of-note self-test quiz (ultra-compact mode)")
     parser.add_argument(
+        "--with-md",
+        action="store_true",
+        help="Also export Obsidian/Notion-compatible Markdown (.md) alongside .docx and .pdf",
+    )
+    parser.add_argument(
         "--render-preview",
         action="store_true",
         help="Export PNG page previews of the PDF (using PyMuPDF) for Agent visual inspection",
@@ -1551,10 +1744,15 @@ def main() -> int:
     stem = safe_slug(args.basename or payload.get("title") or "noteeasy_notes")
     docx_out = out_dir / f"{stem}.docx"
     pdf_out = out_dir / f"{stem}.pdf"
+    md_out = out_dir / f"{stem}.md"
     include_quiz = not args.no_quiz
 
     # 1. Build Word (.docx)
     build_docx(payload, docx_out, base_dir=base_dir, include_quiz=include_quiz)
+
+    # 1b. Optional Markdown (.md)
+    if args.with_md:
+        build_markdown(payload, md_out, base_dir=base_dir, include_quiz=include_quiz)
 
     # 2. Build PDF (.pdf) via 3-tier cascade
     html_str = build_print_html(payload, base_dir=base_dir, include_quiz=include_quiz)
@@ -1569,7 +1767,9 @@ def main() -> int:
 
     preview_images: list[str] = []
     page_count = None
+    bookmark_count = 0
     if pdf_channel and pdf_out.is_file():
+        bookmark_count = enrich_pdf_bookmarks_and_footer(pdf_out, payload, include_quiz=include_quiz)
         try:
             import pymupdf
 
@@ -1588,6 +1788,8 @@ def main() -> int:
         "pdf_size_kb": round(pdf_out.stat().st_size / 1024.0, 1) if pdf_out.is_file() else 0,
         "pdf_channel": pdf_channel,
         "pdf_page_count": page_count,
+        "pdf_bookmarks": bookmark_count,
+        "md_path": str(md_out) if (args.with_md and md_out.is_file()) else None,
         "preview_images": preview_images,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
