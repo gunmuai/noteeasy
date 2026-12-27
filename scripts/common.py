@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
@@ -16,6 +17,22 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+LOCAL_CONFIG_WARNINGS: list[str] = []
+
+
+def get_logger(name: str = "noteeasy") -> logging.Logger:
+    """Return a structured stderr logger (never pollutes JSON on stdout)."""
+    logger = logging.getLogger(name)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("[%(name)s %(levelname)s] %(message)s"))
+        logger.addHandler(handler)
+        level_name = os.environ.get("NOTEEASY_LOG_LEVEL", "WARNING").upper()
+        logger.setLevel(getattr(logging, level_name, logging.WARNING))
+    return logger
+
+
+_LOG = get_logger("noteeasy.common")
 
 
 def _load_local_config() -> dict:
@@ -23,7 +40,10 @@ def _load_local_config() -> dict:
     if cfg_file.is_file():
         try:
             return json.loads(cfg_file.read_text(encoding="utf-8-sig"))
-        except Exception:
+        except Exception as exc:
+            msg = f"读取本地配置文件 {cfg_file.name} 失败，已忽略配置: {exc}"
+            LOCAL_CONFIG_WARNINGS.append(msg)
+            _LOG.warning(msg)
             return {}
     return {}
 
@@ -38,8 +58,10 @@ if LOCAL_CONFIG.get("temp_dir"):
         os.environ["TMP"] = str(_custom_tmp)
         os.environ["TEMP"] = str(_custom_tmp)
         tempfile.tempdir = str(_custom_tmp)
-    except Exception:
-        pass
+    except Exception as exc:
+        msg = f"重定向临时目录至 {_custom_tmp} 失败: {exc}"
+        LOCAL_CONFIG_WARNINGS.append(msg)
+        _LOG.warning(msg)
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -55,8 +77,8 @@ def configure_stdio_utf8() -> None:
         if stream and hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+            except (OSError, ValueError, AttributeError) as exc:
+                _LOG.debug("Skipping stdio UTF-8 reconfigure for %s: %s", stream_name, exc)
 
 
 def get_noteeasy_home() -> Path:
@@ -158,8 +180,8 @@ def find_ffmpeg() -> str | None:
         bundled = imageio_ffmpeg.get_ffmpeg_exe()
         if bundled and Path(bundled).is_file():
             return bundled
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.debug("imageio_ffmpeg lookup skipped: %s", exc)
 
     return None
 

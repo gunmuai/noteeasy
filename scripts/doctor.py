@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
+    LOCAL_CONFIG_WARNINGS,
     REPO_ROOT,
     configure_stdio_utf8,
     find_chromium_browser,
@@ -181,6 +182,7 @@ def run_diagnostics(auto_install: bool = False) -> dict:
         "asr_backends": asr_backends,
         "asr_diagnostics": asr_diag,
         "bilibili_session": check_bilibili_cookie(),
+        "warnings": list(LOCAL_CONFIG_WARNINGS),
     }
 
 

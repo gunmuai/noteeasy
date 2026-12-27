@@ -25,14 +25,18 @@ from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
+    LOCAL_CONFIG_WARNINGS,
     build_jump_url,
     configure_stdio_utf8,
     default_headers_for_url,
     find_ffmpeg,
     format_ffmpeg_headers,
     format_timestamp,
+    get_logger,
     parse_timestamp,
 )
+
+_LOG = get_logger("noteeasy.extract")
 
 
 def load_cached_frame_entry(
@@ -65,7 +69,8 @@ def load_cached_frame_entry(
             "_dhash_int": dhash_val,
             **quality,
         }
-    except Exception:
+    except Exception as exc:
+        _LOG.warning("读取缓存帧 %s 失败，将重新抓取: %s", out_file.name, exc)
         return None
 
 
@@ -83,7 +88,8 @@ def build_contact_sheet(frames: list[dict], out_path: Path, tile_w: int = 560) -
                 th = max(120, int(round(rgb.height * scale)))
                 thumb = rgb.resize((tile_w, th), Image.Resampling.LANCZOS)
                 valid_imgs.append((idx, item, thumb))
-        except Exception:
+        except Exception as exc:
+            _LOG.warning("拼图加载关键帧 %s 失败: %s", img_p.name, exc)
             continue
 
     if not valid_imgs:
@@ -335,8 +341,8 @@ def fetch_remote_frame(
     if out_file.is_file():
         try:
             out_file.unlink()
-        except Exception:
-            pass
+        except OSError as exc:
+            _LOG.debug("清理失败帧 %s 时出错: %s", out_file.name, exc)
 
     return {
         "ok": False,
@@ -414,8 +420,8 @@ def _safe_unlink(path_str: str | None) -> None:
         p = Path(path_str)
         if p.is_file():
             p.unlink()
-    except Exception:
-        pass
+    except OSError as exc:
+        _LOG.debug("清理临时文件 %s 失败: %s", path_str, exc)
 
 
 def build_discovery_grid(duration_sec: float, interval_sec: float | None, max_probes: int) -> list[float]:
@@ -608,13 +614,17 @@ def main() -> int:
             unique_ts.append(ts)
 
     t_batch_start = time.perf_counter()
+    warnings: list[str] = list(LOCAL_CONFIG_WARNINGS)
     raw_results: list[dict] = []
     cache_index_path = frames_dir / "frames_cache_index.json"
     cache_index: dict = {}
     if cache_index_path.is_file():
         try:
             cache_index = json.loads(cache_index_path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            msg = f"读取帧缓存索引 frames_cache_index.json 失败，已重置索引: {exc}"
+            _LOG.warning(msg)
+            warnings.append(msg)
             cache_index = {}
 
     ocr_cache_path = frames_dir / "ocr_cache.json"
@@ -622,7 +632,10 @@ def main() -> int:
     if ocr_cache_path.is_file():
         try:
             ocr_cache = json.loads(ocr_cache_path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            msg = f"读取 OCR 缓存 ocr_cache.json 失败，已重置缓存: {exc}"
+            _LOG.warning(msg)
+            warnings.append(msg)
             ocr_cache = {}
 
     to_fetch: list[tuple[float, Path]] = []
@@ -700,6 +713,8 @@ def main() -> int:
                 item["ocr_text"] = ocr_res.get("ocr_text", "")
                 item["ocr_engine"] = ocr_res.get("ocr_engine", "none")
                 item["ocr_cached"] = False
+                for w in ocr_res.get("ocr_warnings") or []:
+                    warnings.append(f"[{img_name}] {w}")
                 ocr_cache[ocr_key] = {
                     "ocr_text": item["ocr_text"],
                     "ocr_engine": item["ocr_engine"],
@@ -731,6 +746,7 @@ def main() -> int:
         "frames": kept_frames,
         "dropped": dropped_frames,
         "audio_slice": audio_result,
+        "warnings": warnings,
     }
 
     manifest_path = out_dir / "frames_manifest.json"

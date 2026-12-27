@@ -25,6 +25,9 @@ ocr = [
 asr = [
     "faster-whisper>=1.1.0",
 ]
+dev = [
+    "pytest>=8.0.0",
+]
 all = [
     "rapidocr-onnxruntime>=1.2.3",
     "faster-whisper>=1.1.0",

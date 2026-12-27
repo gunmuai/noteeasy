@@ -208,9 +208,11 @@ noteeasy/
 ├── SKILL.md                       # AI Agent 主控工作流指令
 ├── README.md                      # 项目说明文档
 ├── LICENSE                        # MIT 开源许可证
-├── pyproject.toml                 # PEP 621 打包与可选 extras（[ocr] / [asr] / [all]）
+├── pyproject.toml                 # PEP 621 打包与可选 extras（[ocr] / [asr] / [dev] / [all]）
 ├── requirements.txt               # Python 核心依赖清单
 ├── requirements-asr.txt           # 可选本地离线 ASR 依赖（faster-whisper）
+├── requirements-dev.txt           # 开发与 CI 回归测试依赖（pytest）
+├── .github/workflows/ci.yml       # GitHub Actions 自动化 CI（Python 3.11/3.12 全量 pytest）
 ├── scripts/
 │   ├── common.py                  # 跨平台 FFmpeg/浏览器定位、视频级缓存键、CDN TTL 检测与本地路径配置
 │   ├── doctor.py                  # 环境、PDF、OCR 与 ASR（含一键安装命令与兼容指引）自检脚本
@@ -230,7 +232,8 @@ noteeasy/
 ├── examples/
 │   └── sample_note_payload.json   # 算法课精编笔记示例数据
 └── tests/
-    └── test_core.py               # 核心流水线自动化回归测试套件
+    ├── test_core.py               # 核心模块单元测试套件
+    └── test_e2e_local_video.py    # 合成小 MP4 全链路端到端测试与耗时/上下文基准统计
 ```
 
 ---

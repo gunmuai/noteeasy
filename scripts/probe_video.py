@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
     DEFAULT_UA,
+    LOCAL_CONFIG_WARNINGS,
     build_jump_url,
     build_video_cache_key,
     configure_stdio_utf8,
@@ -34,9 +35,12 @@ from common import (
     format_timestamp,
     get_bilibili_cookie_path,
     get_job_cache_dir,
+    get_logger,
     is_stream_url_fresh,
     safe_slug,
 )
+
+_LOG = get_logger("noteeasy.probe")
 
 TOPIC_CUE_PATTERN = re.compile(
     r"(定理|定义|公式|推导|证明|例题|考点|重点|易错|注意|总结|小结|核心|性质|步骤|算法|复杂度|"
@@ -138,7 +142,12 @@ def pick_best_streams(info: dict) -> tuple[dict | None, dict | None]:
     return best_video, best_audio
 
 
-def _fetch_url_text(url: str, headers: dict[str, str], cookie_file: Path | None = None) -> str:
+def _fetch_url_text(
+    url: str,
+    headers: dict[str, str],
+    cookie_file: Path | None = None,
+    warnings: list[str] | None = None,
+) -> str:
     handlers = []
     if cookie_file and cookie_file.is_file():
         import http.cookiejar
@@ -147,8 +156,11 @@ def _fetch_url_text(url: str, headers: dict[str, str], cookie_file: Path | None 
         try:
             jar.load(ignore_discard=True, ignore_expires=True)
             handlers.append(urllib.request.HTTPCookieProcessor(jar))
-        except Exception:
-            pass
+        except Exception as exc:
+            msg = f"加载 Cookie 文件 ({cookie_file.name}) 失败，将以无 Cookie 方式请求: {exc}"
+            _LOG.warning(msg)
+            if warnings is not None:
+                warnings.append(msg)
     opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(url, headers=headers)
     with opener.open(req, timeout=15) as resp:
@@ -199,8 +211,8 @@ def parse_subtitle_payload(raw_text: str, ext: str) -> list[dict]:
                         dur_s = float(ev.get("dDurationMs", 2000)) / 1000.0
                         segments.append({"start": start_s, "end": start_s + dur_s, "text": txt})
                 return segments
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("Subtitle JSON parse fell back to VTT/SRT: %s", exc)
 
     # 2. VTT / SRT text formats
     cleaned_lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -451,8 +463,10 @@ def probe_stream_with_ffmpeg(stream_url: str, headers: dict[str, str]) -> dict:
             timeout=15,
         )
         stderr = proc.stderr or ""
-    except Exception:
-        return {}
+    except Exception as exc:
+        msg = f"FFmpeg 探测流元信息失败: {exc}"
+        _LOG.warning(msg)
+        return {"probe_warning": msg}
 
     info: dict = {}
     dur_m = re.search(r"Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)", stderr)
@@ -481,8 +495,8 @@ def sniff_mooc_media_from_page(url: str, headers: dict[str, str], cookie_file: P
     html_sources: list[str] = []
     try:
         html_sources.append(_fetch_url_text(url, headers=headers, cookie_file=cookie_file))
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning("静态 HTML 抓取失败 (%s): %s", url, exc)
 
     # If static HTML didn't expose media URL, try local Chromium headless DOM dump (for JS-rendered video tags)
     if not any(media_re.search(src) for src in html_sources):
@@ -507,8 +521,8 @@ def sniff_mooc_media_from_page(url: str, headers: dict[str, str], cookie_file: P
                 )
                 if proc.stdout:
                     html_sources.append(proc.stdout)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.warning("Chromium Headless DOM 嗅探失败 (%s): %s", url, exc)
 
     page_title: str | None = None
     for raw_html in html_sources:
@@ -564,8 +578,8 @@ def list_episodes_with_ytdlp(url: str, cookie_file: Path | None) -> dict:
                     "episode_count": len(episodes),
                     "episodes": episodes,
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("B站官方分P接口快路径失败，回退 yt-dlp: %s", exc)
 
     import yt_dlp
 
@@ -770,12 +784,17 @@ def main() -> int:
     probe_file = out_dir / "probe.json"
     cached_probe: dict | None = None
     cached_transcript_file = out_dir / "transcript.txt"
+    warnings: list[str] = list(LOCAL_CONFIG_WARNINGS)
+
     if probe_file.is_file() and not args.force_refresh:
         try:
             cand = json.loads(probe_file.read_text(encoding="utf-8"))
             if cand.get("ok") and cand.get("cache_key", cache_key) == cache_key:
                 cached_probe = cand
-        except Exception:
+        except Exception as exc:
+            msg = f"读取缓存 probe.json 失败，将重新探测: {exc}"
+            _LOG.warning(msg)
+            warnings.append(msg)
             cached_probe = None
 
     if (
@@ -790,7 +809,6 @@ def main() -> int:
         return 0
 
     base_headers = default_headers_for_url(primary_url, referer_override=args.referer)
-    warnings: list[str] = []
 
     info: dict | None = None
     if args.url and not args.stream_url and platform_kind != "direct_media":
@@ -924,6 +942,8 @@ def main() -> int:
             return 2
 
         ff_probe = probe_stream_with_ffmpeg(stream_url, headers=base_headers)
+        if ff_probe.get("probe_warning"):
+            warnings.append(ff_probe["probe_warning"])
         if ff_probe.get("drm_detected"):
             err_payload = {
                 "ok": False,

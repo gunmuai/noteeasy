@@ -39,12 +39,16 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
+    LOCAL_CONFIG_WARNINGS,
     build_jump_url,
     configure_stdio_utf8,
     find_chromium_browser,
     format_timestamp,
+    get_logger,
     safe_slug,
 )
+
+_LOG = get_logger("noteeasy.render")
 
 # ---------------------------------------------------------------------------
 # Offline LaTeX Math -> Unicode (for Word) & -> Styled Math HTML (for PDF)
@@ -1446,7 +1450,12 @@ def build_print_html(payload: dict, base_dir: Path, include_quiz: bool = True) -
     return "\n".join(out)
 
 
-def export_pdf_via_chromium(html_str: str, out_pdf: Path, browser_bin: str) -> bool:
+def export_pdf_via_chromium(
+    html_str: str,
+    out_pdf: Path,
+    browser_bin: str,
+    warnings: list[str] | None = None,
+) -> bool:
     """Render HTML string to vector PDF using ASCII temp paths so CJK filenames never trip Chromium CLI."""
     with tempfile.TemporaryDirectory(prefix="noteeasy_pdf_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -1455,6 +1464,7 @@ def export_pdf_via_chromium(html_str: str, out_pdf: Path, browser_bin: str) -> b
         tmp_html.write_text(html_str, encoding="utf-8")
 
         html_uri = tmp_html.resolve().as_uri()
+        last_err = ""
         for headless_flag in ("--headless=new", "--headless"):
             cmd = [
                 browser_bin,
@@ -1467,7 +1477,7 @@ def export_pdf_via_chromium(html_str: str, out_pdf: Path, browser_bin: str) -> b
                 html_uri,
             ]
             try:
-                subprocess.run(
+                proc = subprocess.run(
                     cmd,
                     capture_output=True,
                     text=True,
@@ -1479,12 +1489,18 @@ def export_pdf_via_chromium(html_str: str, out_pdf: Path, browser_bin: str) -> b
                     out_pdf.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(tmp_pdf, out_pdf)
                     return True
-            except Exception:
-                continue
+                last_err = (proc.stderr or "").strip()[:180] or f"exit_code={proc.returncode}"
+            except Exception as exc:
+                last_err = str(exc)
+        if last_err:
+            msg = f"Chromium Headless PDF 导出失败，尝试降级通道: {last_err}"
+            _LOG.warning(msg)
+            if warnings is not None:
+                warnings.append(msg)
     return False
 
 
-def export_pdf_via_windows_com(docx_path: Path, out_pdf: Path) -> bool:
+def export_pdf_via_windows_com(docx_path: Path, out_pdf: Path, warnings: list[str] | None = None) -> bool:
     """Fallback on Windows when no Chromium browser exists: export .docx via Word or WPS COM."""
     if platform.system() != "Windows":
         return False
@@ -1509,14 +1525,26 @@ exit 1
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
             capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=45,
         )
-        return proc.returncode == 0 and out_pdf.is_file() and out_pdf.stat().st_size > 1024
-    except Exception:
-        return False
+        if proc.returncode == 0 and out_pdf.is_file() and out_pdf.stat().st_size > 1024:
+            return True
+        msg = f"Windows Office/WPS COM 导出 PDF 未成功 (code={proc.returncode})"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
+    except Exception as exc:
+        msg = f"Windows Office/WPS COM 导出异常: {exc}"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
+    return False
 
 
-def export_pdf_via_pymupdf(html_str: str, out_pdf: Path) -> bool:
+def export_pdf_via_pymupdf(html_str: str, out_pdf: Path, warnings: list[str] | None = None) -> bool:
     """Cross-platform pure-Python fallback using PyMuPDF Story HTML layout."""
     try:
         import pymupdf
@@ -1534,11 +1562,20 @@ def export_pdf_via_pymupdf(html_str: str, out_pdf: Path) -> bool:
             writer.end_page()
         writer.close()
         return out_pdf.is_file() and out_pdf.stat().st_size > 1024
-    except Exception:
+    except Exception as exc:
+        msg = f"PyMuPDF Story PDF 兜底导出失败: {exc}"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
         return False
 
 
-def enrich_pdf_bookmarks_and_footer(pdf_path: Path, payload: dict, include_quiz: bool = True) -> int:
+def enrich_pdf_bookmarks_and_footer(
+    pdf_path: Path,
+    payload: dict,
+    include_quiz: bool = True,
+    warnings: list[str] | None = None,
+) -> int:
     """Inject clickable PDF sidebar outline bookmarks (TOC) and clean page number footers via PyMuPDF."""
     try:
         import pymupdf
@@ -1598,7 +1635,11 @@ def enrich_pdf_bookmarks_and_footer(pdf_path: Path, payload: dict, include_quiz:
 
         shutil.move(str(tmp_out), str(pdf_path))
         return len(toc)
-    except Exception:
+    except Exception as exc:
+        msg = f"PDF 书签大纲与页码注入失败: {exc}"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
         return 0
 
 
@@ -1697,7 +1738,12 @@ def build_markdown(payload: dict, out_md: Path, base_dir: Path, include_quiz: bo
     out_md.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
-def render_pdf_previews(pdf_path: Path, preview_dir: Path, max_pages: int = 6) -> tuple[list[str], str | None]:
+def render_pdf_previews(
+    pdf_path: Path,
+    preview_dir: Path,
+    max_pages: int = 6,
+    warnings: list[str] | None = None,
+) -> tuple[list[str], str | None]:
     """Render first N PDF pages to PNGs AND stitch a single 2-column preview_sheet.png for 1-call Agent QA."""
     try:
         import pymupdf
@@ -1732,7 +1778,11 @@ def render_pdf_previews(pdf_path: Path, preview_dir: Path, max_pages: int = 6) -
             sheet.save(sp, optimize=True)
             sheet_path = str(sp.resolve())
         return paths, sheet_path
-    except Exception:
+    except Exception as exc:
+        msg = f"导出 PDF 页面预览图失败: {exc}"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
         return [], None
 
 
@@ -1800,14 +1850,15 @@ def main() -> int:
         build_markdown(payload, md_out, base_dir=base_dir, include_quiz=include_quiz)
 
     # 2. Build PDF (.pdf) via 3-tier cascade
+    warnings: list[str] = list(LOCAL_CONFIG_WARNINGS)
     html_str = build_print_html(payload, base_dir=base_dir, include_quiz=include_quiz)
     pdf_channel = None
     browser = find_chromium_browser()
-    if browser and export_pdf_via_chromium(html_str, pdf_out, browser):
+    if browser and export_pdf_via_chromium(html_str, pdf_out, browser, warnings=warnings):
         pdf_channel = f"chromium_headless ({Path(browser).name})"
-    elif export_pdf_via_windows_com(docx_out, pdf_out):
+    elif export_pdf_via_windows_com(docx_out, pdf_out, warnings=warnings):
         pdf_channel = "windows_office_com"
-    elif export_pdf_via_pymupdf(html_str, pdf_out):
+    elif export_pdf_via_pymupdf(html_str, pdf_out, warnings=warnings):
         pdf_channel = "pymupdf_story"
 
     preview_images: list[str] = []
@@ -1815,16 +1866,22 @@ def main() -> int:
     page_count = None
     bookmark_count = 0
     if pdf_channel and pdf_out.is_file():
-        bookmark_count = enrich_pdf_bookmarks_and_footer(pdf_out, payload, include_quiz=include_quiz)
+        bookmark_count = enrich_pdf_bookmarks_and_footer(
+            pdf_out, payload, include_quiz=include_quiz, warnings=warnings
+        )
         try:
             import pymupdf
 
             with pymupdf.open(str(pdf_out)) as pdoc:
                 page_count = len(pdoc)
-        except Exception:
-            pass
+        except Exception as exc:
+            msg = f"读取 PDF 页数失败: {exc}"
+            _LOG.warning(msg)
+            warnings.append(msg)
         if args.render_preview:
-            preview_images, preview_sheet_path = render_pdf_previews(pdf_out, out_dir / "preview")
+            preview_images, preview_sheet_path = render_pdf_previews(
+                pdf_out, out_dir / "preview", warnings=warnings
+            )
 
     report = {
         "ok": docx_out.is_file() and pdf_out.is_file(),
@@ -1839,6 +1896,7 @@ def main() -> int:
         "md_path": str(md_out) if (args.with_md and md_out.is_file()) else None,
         "preview_sheet_path": preview_sheet_path,
         "preview_images": preview_images,
+        "warnings": warnings,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["ok"] else 1
