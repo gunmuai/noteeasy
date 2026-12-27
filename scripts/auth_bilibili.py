@@ -19,7 +19,16 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import DEFAULT_UA, configure_stdio_utf8, get_bilibili_cookie_path, get_noteeasy_home
+from common import (
+    DEFAULT_UA,
+    LOCAL_CONFIG_WARNINGS,
+    configure_stdio_utf8,
+    get_bilibili_cookie_path,
+    get_logger,
+    get_noteeasy_home,
+)
+
+_LOG = get_logger("noteeasy.auth_bilibili")
 
 QR_GENERATE_API = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
 QR_POLL_API = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
@@ -138,20 +147,23 @@ def _write_netscape_cookies(
     jar.save(str(cookie_out), ignore_discard=True, ignore_expires=True)
     try:
         os.chmod(cookie_out, 0o600)
-    except Exception:
-        pass
+    except OSError as exc:
+        _LOG.debug("Unable to chmod 600 on %s (expected on some Windows FS): %s", cookie_out, exc)
 
 
 def poll_qr(qrcode_key: str, timeout_sec: int = 180, cookie_out: Path | None = None) -> dict:
     target_cookie = cookie_out or get_bilibili_cookie_path()
     jar = http.cookiejar.MozillaCookieJar(str(target_cookie))
     opener = _build_opener(jar)
+    warnings: list[str] = list(LOCAL_CONFIG_WARNINGS)
 
     # Prime buvid cookies from bilibili homepage for cleaner WBI compatibility
     try:
         opener.open("https://www.bilibili.com/", timeout=8).read(512)
-    except Exception:
-        pass
+    except Exception as exc:
+        msg = f"预热 B站主页 buvid Cookie 失败（不影响扫码主流程）: {exc}"
+        warnings.append(msg)
+        _LOG.warning(msg)
 
     deadline = time.time() + timeout_sec
     poll_url = f"{QR_POLL_API}?{urllib.parse.urlencode({'qrcode_key': qrcode_key})}"
@@ -166,13 +178,13 @@ def poll_qr(qrcode_key: str, timeout_sec: int = 180, cookie_out: Path | None = N
             _write_netscape_cookies(jar, data.get("url", ""), target_cookie)
             status = check_session_status(target_cookie)
             status["status"] = "success"
+            status["warnings"] = warnings
             return status
         if code == 86038:
-            return {"status": "expired", "logged_in": False, "message": "二维码已过期，请重新生成"}
-        # 86101 = waiting scan, 86090 = scanned waiting confirm
+            return {"status": "expired", "logged_in": False, "message": "二维码已过期，请重新生成", "warnings": warnings}
         time.sleep(2.0)
 
-    return {"status": "timeout", "logged_in": False, "message": "等待扫码超时"}
+    return {"status": "timeout", "logged_in": False, "message": "等待扫码超时", "warnings": warnings}
 
 
 def main() -> int:

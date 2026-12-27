@@ -1,0 +1,2 @@
+# Development & CI testing dependencies
+pytest>=8.0.0

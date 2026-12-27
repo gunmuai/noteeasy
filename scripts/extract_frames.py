@@ -21,18 +21,109 @@ import sys
 import time
 from pathlib import Path
 
-from PIL import Image, ImageFilter, ImageStat
+from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
+    LOCAL_CONFIG_WARNINGS,
     build_jump_url,
     configure_stdio_utf8,
     default_headers_for_url,
+    emit_progress,
     find_ffmpeg,
     format_ffmpeg_headers,
     format_timestamp,
+    get_logger,
+    parse_time_range,
     parse_timestamp,
 )
+
+_LOG = get_logger("noteeasy.extract")
+
+
+def load_cached_frame_entry(
+    out_file: Path,
+    timestamp_sec: float,
+    cache_index: dict,
+) -> dict | None:
+    """Reuse an already-extracted frame on disk without hitting FFmpeg or the network."""
+    if not (out_file.is_file() and out_file.stat().st_size > 512):
+        return None
+    try:
+        with Image.open(out_file) as im:
+            im.load()
+            quality = analyze_frame_quality(im)
+            dhash_val = compute_dhash(im)
+            w, h = im.size
+        cached_meta = cache_index.get(out_file.name) or {}
+        return {
+            "ok": True,
+            "cached": True,
+            "timestamp_sec": round(float(cached_meta.get("timestamp_sec", timestamp_sec)), 2),
+            "timestamp_label": format_timestamp(float(cached_meta.get("timestamp_sec", timestamp_sec))),
+            "image_path": str(out_file.resolve()),
+            "file_size_kb": round(out_file.stat().st_size / 1024.0, 1),
+            "width": w,
+            "height": h,
+            "auto_cropped": bool(cached_meta.get("auto_cropped", False)),
+            "elapsed_ms": 0,
+            "dhash": f"{dhash_val:016x}",
+            "_dhash_int": dhash_val,
+            **quality,
+        }
+    except Exception as exc:
+        _LOG.warning("读取缓存帧 %s 失败，将重新抓取: %s", out_file.name, exc)
+        return None
+
+
+def build_contact_sheet(frames: list[dict], out_path: Path, tile_w: int = 560) -> str | None:
+    """Stitch kept keyframes into ONE labeled contact-sheet grid so AI Agents screen all frames in 1 read_file call."""
+    valid_imgs: list[tuple[int, dict, Image.Image]] = []
+    for idx, item in enumerate(frames, start=1):
+        img_p = Path(item.get("image_path") or "")
+        if not img_p.is_file():
+            continue
+        try:
+            with Image.open(img_p) as im:
+                rgb = im.convert("RGB")
+                scale = tile_w / float(max(1, rgb.width))
+                th = max(120, int(round(rgb.height * scale)))
+                thumb = rgb.resize((tile_w, th), Image.Resampling.LANCZOS)
+                valid_imgs.append((idx, item, thumb))
+        except Exception as exc:
+            _LOG.warning("拼图加载关键帧 %s 失败: %s", img_p.name, exc)
+            continue
+
+    if not valid_imgs:
+        return None
+
+    cols = 2 if len(valid_imgs) <= 6 else 3
+    rows = (len(valid_imgs) + cols - 1) // cols
+    max_tile_h = max(t.height for _, _, t in valid_imgs)
+    header_h = 34
+    pad = 12
+    cell_w = tile_w
+    cell_h = max_tile_h + header_h
+
+    sheet_w = cols * cell_w + (cols + 1) * pad
+    sheet_h = rows * cell_h + (rows + 1) * pad
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (245, 244, 240))
+    draw = ImageDraw.Draw(sheet)
+
+    for slot, (idx, item, thumb) in enumerate(valid_imgs):
+        r, c = divmod(slot, cols)
+        x0 = pad + c * (cell_w + pad)
+        y0 = pad + r * (cell_h + pad)
+        # Header label bar
+        draw.rectangle([x0, y0, x0 + cell_w, y0 + header_h], fill=(30, 41, 59))
+        label = f"#{idx}  [{item.get('timestamp_label', '')}]  {Path(item['image_path']).name}"
+        draw.text((x0 + 10, y0 + 9), label, fill=(248, 250, 252))
+        sheet.paste(thumb, (x0, y0 + header_h))
+        draw.rectangle([x0, y0, x0 + cell_w, y0 + header_h + thumb.height], outline=(203, 213, 225), width=2)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_path, quality=88, optimize=True)
+    return str(out_path.resolve())
 
 
 def compute_dhash(img: Image.Image) -> int:
@@ -252,8 +343,8 @@ def fetch_remote_frame(
     if out_file.is_file():
         try:
             out_file.unlink()
-        except Exception:
-            pass
+        except OSError as exc:
+            _LOG.debug("清理失败帧 %s 时出错: %s", out_file.name, exc)
 
     return {
         "ok": False,
@@ -331,19 +422,36 @@ def _safe_unlink(path_str: str | None) -> None:
         p = Path(path_str)
         if p.is_file():
             p.unlink()
-    except Exception:
-        pass
+    except OSError as exc:
+        _LOG.debug("清理临时文件 %s 失败: %s", path_str, exc)
 
 
-def build_discovery_grid(duration_sec: float, interval_sec: float | None, max_probes: int) -> list[float]:
+def build_discovery_grid(
+    duration_sec: float,
+    interval_sec: float | None,
+    max_probes: int,
+    time_range: tuple[float, float] | None = None,
+) -> list[float]:
+    if time_range:
+        r_start, r_end = time_range
+        if duration_sec > 0:
+            r_end = min(r_end, duration_sec - 0.5)
+        span = max(1.0, r_end - r_start)
+        step = interval_sec if (interval_sec and interval_sec > 0) else max(10.0, span / max(4, max_probes))
+        points: list[float] = []
+        cur = r_start + min(4.0, step * 0.2)
+        while cur <= r_end and len(points) < max_probes:
+            points.append(round(cur, 1))
+            cur += step
+        return points or [round((r_start + r_end) * 0.5, 1)]
+
     if duration_sec <= 0:
-        # Unknown duration fallback: probe first 20 minutes every 60s
         return [float(t) for t in range(15, 1200, 60)][:max_probes]
 
     margin = min(10.0, duration_sec * 0.03)
     usable = max(1.0, duration_sec - 2 * margin)
     step = interval_sec if (interval_sec and interval_sec > 0) else max(20.0, usable / max(4, max_probes))
-    points: list[float] = []
+    points = []
     cur = margin + min(8.0, step * 0.25)
     while cur < duration_sec - margin and len(points) < max_probes:
         points.append(round(cur, 1))
@@ -411,6 +519,11 @@ def main() -> int:
         help="Comma-separated target timestamps in seconds or MM:SS / HH:MM:SS (e.g. '01:20,04:45,310')",
     )
     parser.add_argument(
+        "--range",
+        dest="time_range",
+        help="Optional lecture time slice to extract (e.g. '10:00-25:00')",
+    )
+    parser.add_argument(
         "--settle-offset",
         type=float,
         default=0.0,
@@ -437,6 +550,16 @@ def main() -> int:
         help="Grab 3 micro-burst frames over 3s in one Range connection to avoid lecturer occlusion (auto-enabled on targeted timestamps)",
     )
     parser.add_argument("--no-smart-burst", action="store_true", help="Disable 3-frame micro-burst selection")
+    parser.add_argument(
+        "--force-refresh",
+        action="store_true",
+        help="Re-extract frames and OCR even if timestamped cache files already exist on disk",
+    )
+    parser.add_argument(
+        "--no-contact-sheet",
+        action="store_true",
+        help="Skip generating contact_sheet.jpg overview grid",
+    )
     parser.add_argument("--workers", type=int, default=3, help="Concurrent FFmpeg Range requests (default 3)")
     parser.add_argument("--timeout", type=int, default=25, help="Per-frame network timeout in seconds")
     parser.add_argument(
@@ -490,6 +613,10 @@ def main() -> int:
             ffmpeg_bin, audio_target_url, headers, a_start, a_dur, audio_file
         )
 
+    parsed_range = parse_time_range(args.time_range)
+    if not parsed_range and isinstance(probe_data.get("time_range"), list) and len(probe_data["time_range"]) == 2:
+        parsed_range = (float(probe_data["time_range"][0]), float(probe_data["time_range"][1]))
+
     target_timestamps: list[float] = []
     mode_used = "targeted"
     if args.timestamps:
@@ -500,13 +627,19 @@ def main() -> int:
             ts = parse_timestamp(tok) + args.settle_offset
             if duration_sec > 2.0:
                 ts = min(max(0.5, ts), duration_sec - 1.0)
+            if parsed_range and not (parsed_range[0] <= ts <= parsed_range[1]):
+                continue
             target_timestamps.append(round(ts, 2))
     elif args.discover or not probe_data.get("candidate_timestamps"):
         mode_used = "discover"
-        target_timestamps = build_discovery_grid(duration_sec, args.interval, args.max_probes)
+        target_timestamps = build_discovery_grid(duration_sec, args.interval, args.max_probes, time_range=parsed_range)
     else:
         mode_used = "from_probe_candidates"
-        target_timestamps = [float(c["timestamp_sec"]) for c in probe_data["candidate_timestamps"]]
+        target_timestamps = [
+            float(c["timestamp_sec"])
+            for c in probe_data["candidate_timestamps"]
+            if (not parsed_range or parsed_range[0] <= float(c["timestamp_sec"]) <= parsed_range[1])
+        ]
 
     # Deduplicate requested timestamps within 1.0s
     unique_ts: list[float] = []
@@ -515,32 +648,83 @@ def main() -> int:
             unique_ts.append(ts)
 
     t_batch_start = time.perf_counter()
+    warnings: list[str] = list(LOCAL_CONFIG_WARNINGS)
     raw_results: list[dict] = []
-    workers = max(1, min(args.workers, 6, len(unique_ts) or 1))
+    cache_index_path = frames_dir / "frames_cache_index.json"
+    cache_index: dict = {}
+    if cache_index_path.is_file():
+        try:
+            cache_index = json.loads(cache_index_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            msg = f"读取帧缓存索引 frames_cache_index.json 失败，已重置索引: {exc}"
+            _LOG.warning(msg)
+            warnings.append(msg)
+            cache_index = {}
 
+    ocr_cache_path = frames_dir / "ocr_cache.json"
+    ocr_cache: dict = {}
+    if ocr_cache_path.is_file():
+        try:
+            ocr_cache = json.loads(ocr_cache_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            msg = f"读取 OCR 缓存 ocr_cache.json 失败，已重置缓存: {exc}"
+            _LOG.warning(msg)
+            warnings.append(msg)
+            ocr_cache = {}
+
+    to_fetch: list[tuple[float, Path]] = []
+    cache_hits = 0
+    for ts in unique_ts:
+        # Stable timestamp-keyed filename so changing the timestamp list never busts existing frame cache!
+        fname = f"frame_t{int(round(ts)):05d}s.jpg"
+        fpath = frames_dir / fname
+        if not args.force_refresh:
+            reused = load_cached_frame_entry(fpath, ts, cache_index)
+            if reused is not None:
+                raw_results.append(reused)
+                cache_hits += 1
+                continue
+        to_fetch.append((ts, fpath))
+
+    workers = max(1, min(args.workers, 6, len(to_fetch) or 1))
     use_burst = bool(args.smart_burst or (mode_used == "targeted" and not args.no_smart_burst))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        future_map = {}
-        for idx, ts in enumerate(unique_ts):
-            fname = f"frame_{idx + 1:02d}_{int(round(ts)):05d}s.jpg"
-            fpath = frames_dir / fname
-            fut = pool.submit(
-                fetch_remote_frame,
-                ffmpeg_bin,
-                stream_url,
-                headers,
-                ts,
-                fpath,
-                args.timeout,
-                1,
-                1920,
-                use_burst,
-            )
-            future_map[fut] = ts
+    if to_fetch:
+        done_cnt = 0
+        total_fetch = len(to_fetch)
+        t_fetch_start = time.perf_counter()
+        emit_progress("extract", 0, total_fetch, f"缓存命中 {cache_hits} 帧，待拉取 {total_fetch} 帧")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {}
+            for ts, fpath in to_fetch:
+                fut = pool.submit(
+                    fetch_remote_frame,
+                    ffmpeg_bin,
+                    stream_url,
+                    headers,
+                    ts,
+                    fpath,
+                    args.timeout,
+                    1,
+                    1920,
+                    use_burst,
+                )
+                future_map[fut] = ts
 
-        for fut in concurrent.futures.as_completed(future_map):
-            raw_results.append(fut.result())
+            for fut in concurrent.futures.as_completed(future_map):
+                res = fut.result()
+                res["cached"] = False
+                raw_results.append(res)
+                done_cnt += 1
+                elapsed = time.perf_counter() - t_fetch_start
+                eta = (elapsed / done_cnt) * (total_fetch - done_cnt) if done_cnt < total_fetch else 0.0
+                emit_progress(
+                    "extract",
+                    done_cnt,
+                    total_fetch,
+                    f"{res.get('timestamp_label', '')} -> {'OK' if res.get('ok') else 'FAIL'}",
+                    eta_sec=eta,
+                )
 
     dedup_thresh = -1 if args.no_dedup else args.dedup_threshold
     max_keep = None if (args.timestamps and args.no_dedup) else args.max_keep
@@ -550,20 +734,49 @@ def main() -> int:
         max_keep=max_keep,
     )
 
+    ocr_cache_hits = 0
     for item in kept_frames:
         item.pop("_dhash_int", None)
         item["jump_url"] = build_jump_url(webpage_url, item["timestamp_sec"])
+        img_name = Path(item["image_path"]).name
+        cache_index[img_name] = {
+            "timestamp_sec": item["timestamp_sec"],
+            "auto_cropped": item.get("auto_cropped", False),
+            "dhash": item.get("dhash"),
+        }
         if args.ocr or args.vision_provider:
-            from ocr_helper import recognize_frame_text
+            ocr_key = f"{item.get('dhash', '')}:{args.vision_provider or 'local'}"
+            if not args.force_refresh and ocr_key in ocr_cache:
+                item["ocr_text"] = ocr_cache[ocr_key].get("ocr_text", "")
+                item["ocr_engine"] = ocr_cache[ocr_key].get("ocr_engine", "cached")
+                item["ocr_cached"] = True
+                ocr_cache_hits += 1
+            else:
+                from ocr_helper import recognize_frame_text
 
-            ocr_res = recognize_frame_text(
-                Path(item["image_path"]),
-                vision_provider=args.vision_provider,
-            )
-            item["ocr_text"] = ocr_res.get("ocr_text", "")
-            item["ocr_engine"] = ocr_res.get("ocr_engine", "none")
+                ocr_res = recognize_frame_text(
+                    Path(item["image_path"]),
+                    vision_provider=args.vision_provider,
+                )
+                item["ocr_text"] = ocr_res.get("ocr_text", "")
+                item["ocr_engine"] = ocr_res.get("ocr_engine", "none")
+                item["ocr_cached"] = False
+                for w in ocr_res.get("ocr_warnings") or []:
+                    warnings.append(f"[{img_name}] {w}")
+                ocr_cache[ocr_key] = {
+                    "ocr_text": item["ocr_text"],
+                    "ocr_engine": item["ocr_engine"],
+                }
     for item in dropped_frames:
         item.pop("_dhash_int", None)
+
+    cache_index_path.write_text(json.dumps(cache_index, ensure_ascii=False, indent=2), encoding="utf-8")
+    if ocr_cache:
+        ocr_cache_path.write_text(json.dumps(ocr_cache, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    contact_sheet_path = None
+    if kept_frames and not args.no_contact_sheet:
+        contact_sheet_path = build_contact_sheet(kept_frames, out_dir / "contact_sheet.jpg")
 
     total_elapsed_s = round(time.perf_counter() - t_batch_start, 2)
     manifest = {
@@ -571,12 +784,17 @@ def main() -> int:
         "mode": mode_used,
         "seek_mechanism": probe_data.get("seek_mechanism", "ffmpeg_http_range"),
         "requested_count": len(unique_ts),
+        "cache_hits": cache_hits,
+        "newly_fetched": len(to_fetch),
+        "ocr_cache_hits": ocr_cache_hits,
         "kept_count": len(kept_frames),
         "dropped_count": len(dropped_frames),
+        "contact_sheet_path": contact_sheet_path,
         "total_elapsed_sec": total_elapsed_s,
         "frames": kept_frames,
         "dropped": dropped_frames,
         "audio_slice": audio_result,
+        "warnings": warnings,
     }
 
     manifest_path = out_dir / "frames_manifest.json"

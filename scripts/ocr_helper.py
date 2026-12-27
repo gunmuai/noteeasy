@@ -19,8 +19,14 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import get_logger
+
+_LOG = get_logger("noteeasy.ocr")
 
 VISION_PRESETS = {
     "glm": {
@@ -69,8 +75,10 @@ def detect_available_ocr_backends() -> list[str]:
         import rapidocr_onnxruntime  # noqa: F401
 
         backends.append("rapidocr_onnx")
-    except Exception:
+    except ImportError:
         pass
+    except Exception as exc:
+        _LOG.warning("rapidocr_onnxruntime import check failed: %s", exc)
     if platform.system() == "Windows":
         backends.append("windows_winrt_ocr")
     if shutil.which("tesseract"):
@@ -144,7 +152,7 @@ def _ocr_with_vlm(
     return None, None
 
 
-def _ocr_with_rapidocr(image_path: Path) -> tuple[str | None, str | None]:
+def _ocr_with_rapidocr(image_path: Path, warnings: list[str] | None = None) -> tuple[str | None, str | None]:
     global _RAPID_OCR_INSTANCE
     try:
         from rapidocr_onnxruntime import RapidOCR
@@ -154,14 +162,19 @@ def _ocr_with_rapidocr(image_path: Path) -> tuple[str | None, str | None]:
         result, _ = _RAPID_OCR_INSTANCE(str(image_path))
         if not result:
             return "", "rapidocr_onnx"
-        # result items: [bbox, text, score]
         lines = [str(item[1]).strip() for item in result if len(item) >= 3 and float(item[2]) >= 0.45 and str(item[1]).strip()]
         return "\n".join(lines), "rapidocr_onnx"
-    except Exception:
+    except ImportError:
+        return None, None
+    except Exception as exc:
+        msg = f"rapidocr_onnx 执行失败: {exc}"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
         return None, None
 
 
-def _ocr_with_windows_winrt(image_path: Path) -> tuple[str | None, str | None]:
+def _ocr_with_windows_winrt(image_path: Path, warnings: list[str] | None = None) -> tuple[str | None, str | None]:
     if platform.system() != "Windows":
         return None, None
     escaped = str(image_path.resolve()).replace("'", "''")
@@ -198,12 +211,19 @@ foreach ($line in $res.Lines) {{ Write-Output $line.Text }}
         )
         if proc.returncode == 0:
             return (proc.stdout or "").strip(), "windows_winrt_ocr"
-    except Exception:
-        pass
+        msg = f"windows_winrt_ocr 返回非零退出码 ({proc.returncode}): {(proc.stderr or '').strip()[:160]}"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
+    except Exception as exc:
+        msg = f"windows_winrt_ocr 执行异常: {exc}"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
     return None, None
 
 
-def _ocr_with_tesseract(image_path: Path) -> tuple[str | None, str | None]:
+def _ocr_with_tesseract(image_path: Path, warnings: list[str] | None = None) -> tuple[str | None, str | None]:
     tess = shutil.which("tesseract")
     if not tess:
         return None, None
@@ -218,8 +238,15 @@ def _ocr_with_tesseract(image_path: Path) -> tuple[str | None, str | None]:
         )
         if proc.returncode == 0:
             return (proc.stdout or "").strip(), "tesseract_cli"
-    except Exception:
-        pass
+        msg = f"tesseract 执行失败 ({proc.returncode}): {(proc.stderr or '').strip()[:160]}"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
+    except Exception as exc:
+        msg = f"tesseract 执行异常: {exc}"
+        _LOG.warning(msg)
+        if warnings is not None:
+            warnings.append(msg)
     return None, None
 
 
@@ -231,6 +258,7 @@ def recognize_frame_text(
     vision_model: str | None = None,
 ) -> dict:
     """Extract text/formulas from a keyframe image using the best available VLM or local OCR engine."""
+    warnings: list[str] = []
     if vision_provider:
         try:
             txt, eng = _ocr_with_vlm(
@@ -241,21 +269,18 @@ def recognize_frame_text(
                 model=vision_model,
             )
             if txt is not None:
-                return {"ocr_text": txt, "ocr_engine": eng}
+                return {"ocr_text": txt, "ocr_engine": eng, "warnings": warnings}
         except Exception as exc:
-            # Fall through cleanly to local offline OCR
-            fallback_note = f"vlm_fallback({exc})"
-        else:
-            fallback_note = None
-    else:
-        fallback_note = None
+            msg = f"VLM ({vision_provider}) 识别失败，降级本地 OCR: {exc}"
+            _LOG.warning(msg)
+            warnings.append(msg)
 
     for fn in (_ocr_with_rapidocr, _ocr_with_windows_winrt, _ocr_with_tesseract):
-        txt, eng = fn(image_path)
+        txt, eng = fn(image_path, warnings=warnings)
         if txt is not None:
             res = {"ocr_text": txt, "ocr_engine": eng}
-            if fallback_note:
-                res["ocr_warning"] = fallback_note
+            if warnings:
+                res["ocr_warnings"] = warnings
             return res
 
-    return {"ocr_text": "", "ocr_engine": "none"}
+    return {"ocr_text": "", "ocr_engine": "none", "ocr_warnings": warnings}

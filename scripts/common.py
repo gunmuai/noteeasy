@@ -3,13 +3,65 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import os
 import platform
 import re
 import shutil
 import sys
+import tempfile
+import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LOCAL_CONFIG_WARNINGS: list[str] = []
+
+
+def get_logger(name: str = "noteeasy") -> logging.Logger:
+    """Return a structured stderr logger (never pollutes JSON on stdout)."""
+    logger = logging.getLogger(name)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("[%(name)s %(levelname)s] %(message)s"))
+        logger.addHandler(handler)
+        level_name = os.environ.get("NOTEEASY_LOG_LEVEL", "WARNING").upper()
+        logger.setLevel(getattr(logging, level_name, logging.WARNING))
+    return logger
+
+
+_LOG = get_logger("noteeasy.common")
+
+
+def _load_local_config() -> dict:
+    cfg_file = REPO_ROOT / "noteeasy.local.json"
+    if cfg_file.is_file():
+        try:
+            return json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            msg = f"读取本地配置文件 {cfg_file.name} 失败，已忽略配置: {exc}"
+            LOCAL_CONFIG_WARNINGS.append(msg)
+            _LOG.warning(msg)
+            return {}
+    return {}
+
+
+LOCAL_CONFIG = _load_local_config()
+
+# Redirect Python tempfile directory off C: drive whenever temp_dir is configured in noteeasy.local.json
+if LOCAL_CONFIG.get("temp_dir"):
+    _custom_tmp = Path(LOCAL_CONFIG["temp_dir"]).expanduser()
+    try:
+        _custom_tmp.mkdir(parents=True, exist_ok=True)
+        os.environ["TMP"] = str(_custom_tmp)
+        os.environ["TEMP"] = str(_custom_tmp)
+        tempfile.tempdir = str(_custom_tmp)
+    except Exception as exc:
+        msg = f"重定向临时目录至 {_custom_tmp} 失败: {exc}"
+        LOCAL_CONFIG_WARNINGS.append(msg)
+        _LOG.warning(msg)
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -25,13 +77,20 @@ def configure_stdio_utf8() -> None:
         if stream and hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+            except (OSError, ValueError, AttributeError) as exc:
+                _LOG.debug("Skipping stdio UTF-8 reconfigure for %s: %s", stream_name, exc)
 
 
 def get_noteeasy_home() -> Path:
-    custom = os.environ.get("NOTEEASY_HOME")
+    custom = os.environ.get("NOTEEASY_HOME") or LOCAL_CONFIG.get("home_dir")
     base = Path(custom).expanduser() if custom else (Path.home() / ".noteeasy")
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_default_output_dir() -> Path:
+    custom = os.environ.get("NOTEEASY_OUTPUT_DIR") or LOCAL_CONFIG.get("default_output_dir")
+    base = Path(custom).expanduser() if custom else (REPO_ROOT / "output")
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -40,6 +99,105 @@ def get_bilibili_cookie_path() -> Path:
     cookie_dir = get_noteeasy_home() / "cookies"
     cookie_dir.mkdir(parents=True, exist_ok=True)
     return cookie_dir / "bilibili.txt"
+
+
+def parse_time_range(raw: str | None) -> tuple[float, float] | None:
+    """Parse clip slice string like '10:00-25:00' or '600-1500' into (start_sec, end_sec)."""
+    if not raw or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    if "-" not in text:
+        raise ValueError(f"时间区间格式应为 START-END（如 10:00-25:00），收到: {raw}")
+    left, right = text.split("-", 1)
+    start_s = parse_timestamp(left)
+    end_s = parse_timestamp(right)
+    if end_s <= start_s:
+        raise ValueError(f"时间区间结束时间必须大于开始时间: {raw}")
+    return round(start_s, 2), round(end_s, 2)
+
+
+def emit_progress(stage: str, current: int, total: int, detail: str = "", eta_sec: float | None = None) -> None:
+    """Emit structured real-time progress to stderr (never pollutes stdout JSON)."""
+    pct = int(round((current / float(max(1, total))) * 100))
+    eta_str = f" | ETA {eta_sec:.1f}s" if (eta_sec is not None and eta_sec >= 0.1) else ""
+    extra = f" | {detail}" if detail else ""
+    try:
+        sys.stderr.write(f"[NoteEasy {stage}] {current}/{total} ({pct}%){eta_str}{extra}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
+def build_video_cache_key(
+    url: str,
+    page: int | None = None,
+    time_range: tuple[float, float] | None = None,
+) -> str:
+    """Build a stable, filesystem-safe cache key from video platform + ID + part number + optional slice range."""
+    plat = detect_platform(url)
+    parsed = urlparse(url)
+    qs = dict(parse_qsl(parsed.query))
+    range_suffix = f"_r{int(time_range[0])}-{int(time_range[1])}" if time_range else ""
+
+    if plat == "bilibili":
+        m = re.search(r"(BV[0-9A-Za-z]{10}|av\d+)", url, re.IGNORECASE)
+        vid = m.group(1) if m else hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+        p_num = page if page is not None else (int(qs["p"]) if qs.get("p", "").isdigit() else 1)
+        return f"bilibili_{vid}_p{p_num}{range_suffix}"
+
+    if plat == "youtube":
+        vid = qs.get("v")
+        if not vid and "youtu.be" in (parsed.netloc or "").lower():
+            vid = parsed.path.strip("/").split("/")[0]
+        if not vid:
+            m = re.search(r"/(?:shorts|embed|live)/([A-Za-z0-9_-]{6,})", parsed.path)
+            vid = m.group(1) if m else hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+        return f"youtube_{vid}{range_suffix}"
+
+    digest = hashlib.sha1(url.strip().encode("utf-8")).hexdigest()[:12]
+    suffix = f"_p{page}" if page is not None else ""
+    return f"{plat}_{digest}{suffix}{range_suffix}"
+
+
+def get_job_cache_dir(
+    url: str,
+    page: int | None = None,
+    time_range: tuple[float, float] | None = None,
+) -> Path:
+    """Return deterministic staged cache directory for a given video (and episode/part/range)."""
+    job_dir = get_noteeasy_home() / "jobs" / build_video_cache_key(url, page=page, time_range=time_range)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    return job_dir
+
+
+def is_stream_url_fresh(probe_data: dict, max_age_sec: int = 3600, min_ttl_sec: int = 180) -> bool:
+    """Verify cached CDN stream_url is still valid (checks signed deadline/expire params + probe age)."""
+    stream_url = str(probe_data.get("stream_url") or "")
+    if not stream_url:
+        return False
+
+    now = time.time()
+    qs = dict(parse_qsl(urlparse(stream_url).query))
+    for ttl_key in ("deadline", "expire", "expires", "exp"):
+        raw_val = qs.get(ttl_key)
+        if raw_val and raw_val.isdigit():
+            exp_ts = int(raw_val)
+            # Only treat as Unix epoch seconds if > 1_600_000_000
+            if exp_ts > 1_600_000_000:
+                return (exp_ts - now) > min_ttl_sec
+
+    probed_at = probe_data.get("probed_at")
+    if isinstance(probed_at, (int, float)):
+        return (now - float(probed_at)) < max_age_sec
+    return False
+
+
+def get_asr_python_executable() -> str | None:
+    """Optional external Python (e.g. a Python 3.12 venv) configured for local faster-whisper ASR."""
+    custom = os.environ.get("NOTEEASY_ASR_PYTHON") or LOCAL_CONFIG.get("asr_python")
+    if custom and Path(custom).is_file():
+        return str(Path(custom).resolve())
+    return None
 
 
 def find_ffmpeg() -> str | None:
@@ -58,8 +216,8 @@ def find_ffmpeg() -> str | None:
         bundled = imageio_ffmpeg.get_ffmpeg_exe()
         if bundled and Path(bundled).is_file():
             return bundled
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.debug("imageio_ffmpeg lookup skipped: %s", exc)
 
     return None
 

@@ -15,6 +15,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
@@ -22,17 +23,26 @@ from urllib.parse import parse_qsl, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
     DEFAULT_UA,
+    LOCAL_CONFIG_WARNINGS,
     build_jump_url,
+    build_video_cache_key,
     configure_stdio_utf8,
     default_headers_for_url,
     detect_platform,
+    emit_progress,
     find_chromium_browser,
     find_ffmpeg,
     format_ffmpeg_headers,
     format_timestamp,
     get_bilibili_cookie_path,
+    get_job_cache_dir,
+    get_logger,
+    is_stream_url_fresh,
+    parse_time_range,
     safe_slug,
 )
+
+_LOG = get_logger("noteeasy.probe")
 
 TOPIC_CUE_PATTERN = re.compile(
     r"(定理|定义|公式|推导|证明|例题|考点|重点|易错|注意|总结|小结|核心|性质|步骤|算法|复杂度|"
@@ -134,7 +144,12 @@ def pick_best_streams(info: dict) -> tuple[dict | None, dict | None]:
     return best_video, best_audio
 
 
-def _fetch_url_text(url: str, headers: dict[str, str], cookie_file: Path | None = None) -> str:
+def _fetch_url_text(
+    url: str,
+    headers: dict[str, str],
+    cookie_file: Path | None = None,
+    warnings: list[str] | None = None,
+) -> str:
     handlers = []
     if cookie_file and cookie_file.is_file():
         import http.cookiejar
@@ -143,8 +158,11 @@ def _fetch_url_text(url: str, headers: dict[str, str], cookie_file: Path | None 
         try:
             jar.load(ignore_discard=True, ignore_expires=True)
             handlers.append(urllib.request.HTTPCookieProcessor(jar))
-        except Exception:
-            pass
+        except Exception as exc:
+            msg = f"加载 Cookie 文件 ({cookie_file.name}) 失败，将以无 Cookie 方式请求: {exc}"
+            _LOG.warning(msg)
+            if warnings is not None:
+                warnings.append(msg)
     opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(url, headers=headers)
     with opener.open(req, timeout=15) as resp:
@@ -195,8 +213,8 @@ def parse_subtitle_payload(raw_text: str, ext: str) -> list[dict]:
                         dur_s = float(ev.get("dDurationMs", 2000)) / 1000.0
                         segments.append({"start": start_s, "end": start_s + dur_s, "text": txt})
                 return segments
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("Subtitle JSON parse fell back to VTT/SRT: %s", exc)
 
     # 2. VTT / SRT text formats
     cleaned_lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -322,6 +340,63 @@ def choose_and_download_subtitles(
     return merged, meta
 
 
+def generate_transcript_digest(
+    transcript: list[dict],
+    chapters: list[dict],
+    duration_sec: float,
+    title: str,
+) -> str:
+    """Compress long lecture transcripts into a structured, token-efficient cue digest with line ranges."""
+    if not transcript:
+        return ""
+
+    out: list[str] = [
+        f"# 字幕结构化速览（{title}）",
+        f"- 原始字幕行数：{len(transcript)} 行 | 视频时长：{format_timestamp(duration_sec) if duration_sec else '未知'}",
+        "- 用途：长课优先读本摘要定位章节与关键时间戳，按需再用行号 (`L起-L止`) 精读 `transcript.txt` 局部原文。\n",
+    ]
+
+    # Build time windows from chapters if present, otherwise adaptive 4-minute windows
+    windows: list[tuple[str, float, float]] = []
+    if chapters:
+        for ch in chapters:
+            windows.append((ch.get("title") or "未命名章节", float(ch["start_time"]), float(ch["end_time"])))
+    else:
+        total_d = max(duration_sec, transcript[-1]["end"] if transcript else 0.0)
+        step = 240.0 if total_d >= 1800 else 180.0
+        cur = 0.0
+        idx = 1
+        while cur < total_d:
+            nxt = min(total_d + 1.0, cur + step)
+            windows.append((f"片段 {idx}", cur, nxt))
+            cur = nxt
+            idx += 1
+
+    for w_title, st, et in windows:
+        bucket: list[tuple[int, dict]] = [
+            (line_no, seg)
+            for line_no, seg in enumerate(transcript, start=1)
+            if st <= seg["start"] < et
+        ]
+        if not bucket:
+            continue
+        l_start, l_end = bucket[0][0], bucket[-1][0]
+        out.append(f"## [{format_timestamp(st)} - {format_timestamp(et)}] {w_title} (`L{l_start}-L{l_end}`)")
+        picked: list[tuple[int, dict]] = [bucket[0]]
+        for ln, seg in bucket[1:]:
+            if TOPIC_CUE_PATTERN.search(seg["text"]):
+                picked.append((ln, seg))
+            if len(picked) >= 5:
+                break
+        if len(picked) == 1 and len(bucket) > 2:
+            picked.append(bucket[len(bucket) // 2])
+        for ln, seg in picked:
+            out.append(f"- `L{ln}` [{format_timestamp(seg['start'])}] {seg['text'][:110]}")
+        out.append("")
+
+    return "\n".join(out).rstrip() + "\n"
+
+
 def suggest_candidate_timestamps(
     duration_sec: float,
     chapters: list[dict],
@@ -390,8 +465,10 @@ def probe_stream_with_ffmpeg(stream_url: str, headers: dict[str, str]) -> dict:
             timeout=15,
         )
         stderr = proc.stderr or ""
-    except Exception:
-        return {}
+    except Exception as exc:
+        msg = f"FFmpeg 探测流元信息失败: {exc}"
+        _LOG.warning(msg)
+        return {"probe_warning": msg}
 
     info: dict = {}
     dur_m = re.search(r"Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)", stderr)
@@ -420,8 +497,8 @@ def sniff_mooc_media_from_page(url: str, headers: dict[str, str], cookie_file: P
     html_sources: list[str] = []
     try:
         html_sources.append(_fetch_url_text(url, headers=headers, cookie_file=cookie_file))
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning("静态 HTML 抓取失败 (%s): %s", url, exc)
 
     # If static HTML didn't expose media URL, try local Chromium headless DOM dump (for JS-rendered video tags)
     if not any(media_re.search(src) for src in html_sources):
@@ -446,8 +523,8 @@ def sniff_mooc_media_from_page(url: str, headers: dict[str, str], cookie_file: P
                 )
                 if proc.stdout:
                     html_sources.append(proc.stdout)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.warning("Chromium Headless DOM 嗅探失败 (%s): %s", url, exc)
 
     page_title: str | None = None
     for raw_html in html_sources:
@@ -503,8 +580,8 @@ def list_episodes_with_ytdlp(url: str, cookie_file: Path | None) -> dict:
                     "episode_count": len(episodes),
                     "episodes": episodes,
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("B站官方分P接口快路径失败，回退 yt-dlp: %s", exc)
 
     import yt_dlp
 
@@ -636,6 +713,11 @@ def main() -> int:
     parser.add_argument("--referer", help="Optional custom HTTP Referer header")
     parser.add_argument("--page", type=int, help="1-based episode/part number for multi-part videos (?p=N)")
     parser.add_argument(
+        "--range",
+        dest="time_range",
+        help="Optional lecture time slice to process (e.g. '10:00-25:00' or '600-1500')",
+    )
+    parser.add_argument(
         "--list-pages",
         action="store_true",
         help="List all episodes/parts of a Bilibili multi-part video or YouTube playlist and exit",
@@ -650,6 +732,11 @@ def main() -> int:
         default="auto",
         choices=["auto", "siliconflow", "groq", "openai", "local"],
         help="ASR backend when --auto-asr is set (default: auto)",
+    )
+    parser.add_argument(
+        "--force-refresh",
+        action="store_true",
+        help="Bypass cached probe.json & transcript.txt and re-fetch fresh stream/subtitles",
     )
     parser.add_argument("--cookies", help="Path to Netscape cookies.txt")
     parser.add_argument(
@@ -687,12 +774,6 @@ def main() -> int:
         print(json.dumps(ep_report, ensure_ascii=False, indent=2))
         return 0
 
-    if not args.out_dir:
-        parser.error("--out-dir is required unless --list-pages is set")
-
-    out_dir = Path(args.out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     # Auto-detect p=N from Bilibili URL if --page not explicitly passed
     page_num = args.page
     if page_num is None and args.url and platform_kind == "bilibili":
@@ -700,8 +781,47 @@ def main() -> int:
         if qs.get("p", "").isdigit():
             page_num = int(qs["p"])
 
+    parsed_range = parse_time_range(args.time_range)
+    out_dir = (
+        Path(args.out_dir).resolve()
+        if args.out_dir
+        else get_job_cache_dir(primary_url, page=page_num, time_range=parsed_range)
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_key = build_video_cache_key(primary_url, page=page_num, time_range=parsed_range)
+    emit_progress("probe", 0, 1, f"开始解析 {cache_key}")
+
+    # Staged Cache Checkpoint Check:
+    # 1) If cached probe.json has a still-fresh signed stream_url, return instantaneously (<0.02s).
+    # 2) If stream_url expired (e.g. >2h old Bilibili deadline), refresh stream_url ONLY while reusing cached transcript.txt!
+    probe_file = out_dir / "probe.json"
+    cached_probe: dict | None = None
+    cached_transcript_file = out_dir / "transcript.txt"
+    warnings: list[str] = list(LOCAL_CONFIG_WARNINGS)
+
+    if probe_file.is_file() and not args.force_refresh:
+        try:
+            cand = json.loads(probe_file.read_text(encoding="utf-8"))
+            if cand.get("ok") and cand.get("cache_key", cache_key) == cache_key:
+                cached_probe = cand
+        except Exception as exc:
+            msg = f"读取缓存 probe.json 失败，将重新探测: {exc}"
+            _LOG.warning(msg)
+            warnings.append(msg)
+            cached_probe = None
+
+    if (
+        cached_probe is not None
+        and is_stream_url_fresh(cached_probe)
+        and (cached_probe.get("has_subtitles") or not args.auto_asr)
+    ):
+        cached_probe["cache_hit"] = "full"
+        summary = {k: v for k, v in cached_probe.items() if k not in ("stream_url", "audio_stream_url", "http_headers")}
+        summary["probe_json_path"] = str(probe_file)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
     base_headers = default_headers_for_url(primary_url, referer_override=args.referer)
-    warnings: list[str] = []
 
     info: dict | None = None
     if args.url and not args.stream_url and platform_kind != "direct_media":
@@ -835,6 +955,8 @@ def main() -> int:
             return 2
 
         ff_probe = probe_stream_with_ffmpeg(stream_url, headers=base_headers)
+        if ff_probe.get("probe_warning"):
+            warnings.append(ff_probe["probe_warning"])
         if ff_probe.get("drm_detected"):
             err_payload = {
                 "ok": False,
@@ -857,6 +979,20 @@ def main() -> int:
             "vcodec": ff_probe.get("vcodec", "unknown"),
         }
 
+    # Reuse cached immutable transcript.txt if stream_url merely expired (avoids re-running subtitles or ASR!)
+    cache_hit_status = "miss"
+    if not transcript and not args.force_refresh and cached_transcript_file.is_file() and cached_transcript_file.stat().st_size > 20:
+        reused_lines = cached_transcript_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        line_re = re.compile(r"^\[(\d{2}:\d{2}(?::\d{2})?)\]\s*(.+)$")
+        for ln in reused_lines:
+            m = line_re.match(ln.strip())
+            if m:
+                st_s = _parse_timecode_str(m.group(1))
+                transcript.append({"start": st_s, "end": st_s + 5.0, "text": m.group(2).strip()})
+        if transcript:
+            sub_meta = (cached_probe or {}).get("subtitle_meta") or {"source": "cached_transcript", "merged_count": len(transcript)}
+            cache_hit_status = "transcript_reused_stream_refreshed"
+
     if not transcript and args.auto_asr and (audio_stream_url or stream_url):
         try:
             from transcribe_helper import transcribe_remote_audio
@@ -870,24 +1006,49 @@ def main() -> int:
                 transcript = clean_and_merge_segments(asr_segs)
                 sub_meta = {"language": "auto", "source": asr_engine, "merged_count": len(transcript)}
             else:
-                warnings.append("未检测到可用的 ASR 语音转写后端（可配置 SILICONFLOW_API_KEY 免费转写或安装 faster-whisper）。")
+                warnings.append("未检测到可用的 ASR 语音转写后端（运行 scripts/doctor.py 查看一键安装命令或配置 SILICONFLOW_API_KEY）。")
         except Exception as exc:
             warnings.append(f"自动语音转写失败，回退视觉抽帧模式: {exc}")
 
+    # Apply --range START-END slice to transcript and chapters so long lectures stay tightly scoped
+    if parsed_range:
+        r_start, r_end = parsed_range
+        if duration_sec > 0:
+            r_end = min(r_end, duration_sec)
+            parsed_range = (r_start, r_end)
+        if transcript:
+            transcript = [s for s in transcript if r_start <= s["start"] <= r_end]
+        if chapters:
+            chapters = [c for c in chapters if c["end_time"] >= r_start and c["start_time"] <= r_end]
+
     transcript_path: str | None = None
+    transcript_digest_path: str | None = None
     if transcript:
         t_file = out_dir / "transcript.txt"
         lines = [f"[{format_timestamp(seg['start'])}] {seg['text']}" for seg in transcript]
         t_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
         transcript_path = str(t_file)
 
+        if len(transcript) > 60:
+            digest_text = generate_transcript_digest(transcript, chapters, duration_sec, title)
+            d_file = out_dir / "transcript_digest.md"
+            d_file.write_text(digest_text, encoding="utf-8")
+            transcript_digest_path = str(d_file)
+
     candidates = suggest_candidate_timestamps(duration_sec, chapters, transcript)
+    if parsed_range:
+        candidates = [c for c in candidates if parsed_range[0] <= c["timestamp_sec"] <= parsed_range[1]]
     for c in candidates:
         c["jump_url"] = build_jump_url(webpage_url, c["timestamp_sec"])
 
+    emit_progress("probe", 1, 1, f"完成 ({title[:28]})")
     is_hls_proto = "m3u8" in (stream_meta.get("protocol") or "").lower() or ".m3u8" in (stream_url or "").lower()
     result = {
         "ok": True,
+        "cache_key": cache_key,
+        "cache_hit": cache_hit_status,
+        "probed_at": int(time.time()),
+        "time_range": list(parsed_range) if parsed_range else None,
         "title": title,
         "slug": safe_slug(title),
         "platform": platform_kind,
@@ -903,6 +1064,9 @@ def main() -> int:
         "has_subtitles": bool(transcript),
         "subtitle_meta": sub_meta,
         "transcript_path": transcript_path,
+        "transcript_digest_path": transcript_digest_path,
+        "transcript_line_count": len(transcript),
+        "recommended_transcript_file": transcript_digest_path or transcript_path,
         "chapters": chapters,
         "candidate_timestamps": candidates,
         "recommended_extraction_mode": "targeted" if (transcript or chapters) else "discover",

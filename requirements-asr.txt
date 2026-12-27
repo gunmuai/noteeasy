@@ -1,0 +1,4 @@
+# Optional local offline Speech-to-Text (ASR) dependencies for no-subtitle lectures.
+# Install with: pip install -r requirements-asr.txt
+# Or via PEP 621 extras: pip install -e ".[asr]"
+faster-whisper>=1.1.0
