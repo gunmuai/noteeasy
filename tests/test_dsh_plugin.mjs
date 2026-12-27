@@ -68,7 +68,8 @@ try {
   assert.equal(page.has_more, true)
 
   const docRes = await inspect.execute({ action: 'doctor' })
-  assert.equal(typeof docRes.python, 'string')
+  assert.equal(typeof docRes.python, 'object')
+  assert.ok(docRes.python?.version || docRes.python?.executable)
   assert.ok('asr_diagnostics' in docRes)
 
   // 4. Test noteeasy_render_notes end-to-end (Word + PDF + validation)
