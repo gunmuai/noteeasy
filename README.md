@@ -22,7 +22,9 @@
 - **克制、高密度、零废话的双格式文档（`.docx` + `.pdf`）**：
   - **拒绝 AI 车轱辘话复读**：顶部只保留半页以内的**考前知识脉络**（层级树骨架），正文直奔图文核心考点、三线对比表、公式/代码块与克制的重点/易错提示框，文末附精炼自测题。
   - **双通道高保真渲染**：`python-docx` 原生生成可编辑 Word（中英双字体绑定、可点击回跳原片秒数的超链接、防断页控制）；独立 HTML5+CSS（内置离线 LaTeX 分式/上下标数学公式排版）驱动本地 Chromium/Edge/Chrome Headless 直出矢量 PDF（无浏览器时自动降级 Office COM 或 PyMuPDF 兜底）。
-- **零额外 LLM API Key 门槛**：脚本专注流解析、远程抽帧与排版，多模态读图与知识提炼直接复用当前宿主 AI Agent。
+- **全生态主流大模型与全客户端通吃**：
+  - **多模态与纯文本模型双兼容**：不仅支持 Gemini、Claude、GPT-4o、智谱 `GLM-4V`、通义 `Qwen2.5-VL`、豆包视觉版、Kimi 多模态直接看图，还专为 **`DeepSeek-V3 / DeepSeek-R1`** 等纯文本模型内置了 **RapidOCR 本地离线识图兜底** 与 **“轻量视觉模型 + DeepSeek”双模型协同**；
+  - **三种接入方式**：① 标准 `SKILL.md`（Antigravity / Claude Code / Cursor / Cline / Roo Code / Trae）；② 标准 **`mcp_server.py`**（Cherry Studio / Chatbox / Dify / Claude Desktop 等任意 MCP 客户端）；③ 独立 **`auto_note.py` CLI**（直连国内外主流模型 API 一条命令成稿）。
 
 ---
 
@@ -52,6 +54,34 @@ flowchart LR
     H --> I["可编辑精美 Word (.docx)"]
     H --> J["印刷级矢量 PDF (.pdf)"]
 ```
+
+---
+
+## 支持的主流大模型与客户端生态
+
+NoteEasy 同时支持 **原生多模态大模型（直接读帧）** 与 **纯文本推理大模型（通过内置离线 RapidOCR 或双模型协同读帧）**：
+
+### 1. 原生多模态模型（有字幕 / 无字幕纯板书网课开箱满血支持 ✅）
+
+| 厂商 / 生态 | 支持的主流模型 | 场景优势 |
+| :--- | :--- | :--- |
+| **Google Gemini** | `Gemini 2.5 Pro / Flash`、`Gemini 3 / 4` 系列 | 多模态读图与手写板书微积分公式识别极强 |
+| **Anthropic Claude** | `Claude 3.5 / 3.7 Sonnet`、`Claude 4 / 4.5 / 4.6 (Sonnet / Opus)` | 结构化逻辑梳理、代码课与长文档排版极稳 |
+| **OpenAI** | `GPT-4o`、`GPT-4.1`、`GPT-5` 系列、`o3 / o4-mini` | 综合图文理解与公式还原均衡 |
+| **智谱 GLM（视觉版）** | `GLM-4V-Plus`、`GLM-4V-Flash`（官方免费接口）、`GLM-4.5V` | 国内直连高速，中文 PPT 与板书识别准确 |
+| **阿里通义千问（VL）** | `Qwen2.5-VL (72B / 32B / 7B)`、`Qwen-VL-Max / Plus`、`Qwen3` 多模态版 | 中文课件、表格与复杂数学公式 OCR 拔尖 |
+| **字节豆包（视觉版）** | `Doubao-1.5-vision-pro`、`Doubao-Seed-1.6`（多模态版） | 国内高并发低延迟，中文网课理解自然 |
+| **月之暗面 Kimi** | `Kimi K2.5`、`moonshot-v1-vision-preview` | 长上下文优势明显，适合 1~2 小时大课 |
+| **其他多模态模型** | 腾讯 `Hunyuan-Vision`、阶跃星辰 `Step-1V / 2V`、xAI `Grok` 视觉版、`Llama-3.2-Vision` | 均支持直接读取 1080P 关键帧图片 |
+
+### 2. 纯文本主力推理/编程模型（自动启用离线 RapidOCR 或双模型协同 ⚡）
+
+| 厂商 / 生态 | 支持的主流模型 | 协同工作机制 |
+| :--- | :--- | :--- |
+| **DeepSeek** | `DeepSeek-V3 (deepseek-chat)`、`DeepSeek-R1 (deepseek-reasoner)` | 自动通过内置离线 `RapidOCR` 提取每张 PPT/板书文字写入 `ocr_text`；或搭配免费 `GLM-4V-Flash` 识图后再交由 DeepSeek 深度提炼 |
+| **智谱 GLM（纯文本）** | `GLM-4-Plus / Air / Flash`、`GLM-4.5 / 4.7`（Coding Plan） | 同上，支持本地 OCR 或同账号 `GLM-4V-Flash` 视觉辅助 |
+| **通义千问（纯文本）** | `Qwen-Max / Plus`、`Qwen2.5-Coder`、`QwQ-32B` | 同上，支持本地 OCR 或 `Qwen-VL` 视觉辅助 |
+| **硅基流动 / 其他** | `SiliconFlow` 全系模型、`Doubao-pro`、`Moonshot-v1`、`Llama-3.3-70B` | 兼容所有 OpenAI 格式接口 |
 
 ---
 
@@ -97,7 +127,42 @@ python scripts/auth_bilibili.py
 - `用 noteeasy 提取这个 YouTube 算法教程的核心考点和板书截图，生成精简版笔记：https://www.youtube.com/watch?v=...`
 - `把这节学校慕课做成考前知识脉络 + 重点图文笔记：<课程链接>`
 
-### 命令行独立测试组件
+### 在 Cherry Studio / Chatbox / Cline / Cursor 中作为 MCP 服务使用（适配 DeepSeek & GLM）
+
+任何支持 **MCP（Model Context Protocol）** 的桌面客户端，只需在 `mcpServers` 配置中添加：
+
+```json
+{
+  "mcpServers": {
+    "noteeasy": {
+      "command": "python",
+      "args": ["/你的路径/noteeasy/scripts/mcp_server.py"]
+    }
+  }
+}
+```
+> Windows 用户可将 `"command"` 填为 `"py"`。`mcp_server.py` 默认开启 `enable_ocr=true`，即使客户端当前挂载的是纯文本 `DeepSeek-V3 / R1`，也能自动收到每张关键帧的板书/PPT 识别文本并完成图文排版！
+
+### 独立命令行一键成稿（直连 DeepSeek / 智谱 GLM / 通义千问 / 豆包 / Kimi API）
+
+脱离 AI 客户端，也可直接通过 `scripts/auto_note.py` 一条命令从视频 URL 生成 `.docx` + `.pdf`：
+
+```bash
+# 1. 纯文本 DeepSeek-V3 + 本地离线 RapidOCR 识图
+export DEEPSEEK_API_KEY="sk-..."
+python scripts/auto_note.py --url "https://www.bilibili.com/video/BV1..." --provider deepseek --out-dir ./output
+
+# 2. 黄金性价比双模型组合：智谱免费 GLM-4V-Flash 看板书公式 + DeepSeek-R1 写高密度笔记
+export DEEPSEEK_API_KEY="sk-..."
+export ZHIPU_API_KEY="..."
+python scripts/auto_note.py --url "https://www.bilibili.com/video/BV1..." --provider deepseek --model deepseek-reasoner --vision-provider glm --out-dir ./output
+
+# 3. 智谱 GLM-4V / 通义千问 Qwen-VL 单模型多模态直出
+export ZHIPU_API_KEY="..."
+python scripts/auto_note.py --url "https://www.youtube.com/watch?v=..." --provider glm --model glm-4v-plus --out-dir ./output
+```
+
+### 命令行分步调试组件
 
 1. **用内置示例一键验证 Word + PDF 双通道排版效果**：
    ```bash
@@ -124,11 +189,14 @@ noteeasy/
 ├── requirements.txt               # Python 依赖清单
 ├── scripts/
 │   ├── common.py                  # 跨平台 FFmpeg/浏览器定位、防盗链头与回跳链接工具
-│   ├── doctor.py                  # 环境与 PDF 渲染通道一键自检脚本
+│   ├── doctor.py                  # 环境、PDF 通道与离线 OCR 引擎一键自检脚本
 │   ├── auth_bilibili.py           # B站官方 Web 二维码扫码会话助手（解锁 1080P + AI 字幕）
 │   ├── probe_video.py             # B站 / YouTube / 慕课流解析与字幕清洗提取器
-│   ├── extract_frames.py          # FFmpeg HTTP Range / HLS 远程并发抽帧、dHash 去重与黑边裁切
-│   └── render_notes.py            # 结构化 JSON -> 原生 .docx + 印刷级 .pdf 双通道渲染器
+│   ├── extract_frames.py          # FFmpeg HTTP Range / HLS 远程并发抽帧、dHash 去重、黑边裁切与 --ocr
+│   ├── ocr_helper.py              # 三级关键帧识字引擎（可选视觉 VLM -> 离线 RapidOCR -> 系统原生 OCR）
+│   ├── render_notes.py            # 结构化 JSON -> 原生 .docx + 印刷级 .pdf 双通道渲染器
+│   ├── mcp_server.py              # 零依赖标准 MCP Server（适配 Cherry Studio / Cline / Cursor 等）
+│   └── auto_note.py               # 独立一键成稿 CLI（预置 DeepSeek / GLM / 千问 / 豆包 / Kimi / OpenAI / Gemini）
 ├── references/
 │   ├── note-schema.md             # 笔记 JSON Schema 与反冗余高密度写作规范
 │   └── platform-playbook.md       # 三大视频平台适配细节与排障手册

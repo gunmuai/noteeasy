@@ -64,14 +64,20 @@ py "<SKILL_DIR>/scripts/probe_video.py" --url "<VIDEO_URL>" --out-dir "<WORK_DIR
 - **分支 A：有字幕或有章节（精准定点抽帧，推荐）**
   1. 先用 `read_file` 阅读 `<WORK_DIR>/transcript.txt`（及 `probe.json` 的 `chapters`），理解整节课讲了哪几个核心模块，挑选 **6 ~ 12 个** 关键板书/PPT/推导完成时刻的时间戳（**技巧**：选在老师讲完某页核心推导准备翻页前的时间点，而不是刚翻到空白页的第 1 秒！）。
   2. 执行并发 HTTP Range 远程抽帧（自动注入防盗链头、自动裁除画面黑边、自动剔除黑屏与 dHash 重复页）：
+     - **若当前宿主模型具备多模态读图能力**（如 Gemini、Claude、GPT-4o、GLM-4V、Qwen-VL、Doubao-Vision、Kimi-Vision）：直接运行抽帧并在第 3 步用 `read_file` 读图；
+     - **若当前宿主模型为纯文本模型**（如 `DeepSeek-V3` / `DeepSeek-R1` / `GLM-4` 纯文本版 / `QwQ`）：**务必追加 `--ocr` 参数**（或 `--vision-provider glm`），脚本会自动用本地离线 RapidOCR（或轻量视觉模型）提取每张关键帧上的板书/PPT 文字写入 `frames_manifest.json` 的 `ocr_text` 字段！
      ```bash
+     # 多模态模型
      py "<SKILL_DIR>/scripts/extract_frames.py" --probe-json "<WORK_DIR>/probe.json" --timestamps "01:45,05:20,09:50,14:10" --out-dir "<WORK_DIR>"
+
+     # 纯文本模型（DeepSeek-V3 / R1 等）追加 --ocr
+     py "<SKILL_DIR>/scripts/extract_frames.py" --probe-json "<WORK_DIR>/probe.json" --timestamps "01:45,05:20,09:50,14:10" --ocr --out-dir "<WORK_DIR>"
      ```
 
 - **分支 B：无字幕网课（稀疏探测 + dHash 翻页捕捉）**
-  1. 启用 `--discover` 自动在全片范围做远程稀疏探测，通过 64 位感知哈希捕捉 PPT 翻页/板书切换点：
+  1. 启用 `--discover` 自动在全片范围做远程稀疏探测，通过 64 位感知哈希捕捉 PPT 翻页/板书切换点（纯文本模型同样追加 `--ocr`）：
      ```bash
-     py "<SKILL_DIR>/scripts/extract_frames.py" --probe-json "<WORK_DIR>/probe.json" --discover --max-probes 24 --max-keep 10 --out-dir "<WORK_DIR>"
+     py "<SKILL_DIR>/scripts/extract_frames.py" --probe-json "<WORK_DIR>/probe.json" --discover --max-probes 24 --max-keep 10 --ocr --out-dir "<WORK_DIR>"
      ```
   2. 如某段纯口述重点仅靠画面不够清晰，可追加 `--audio-slice "开始秒:时长秒"` 拉取几百 KB 的 32kbps 极小音频切片辅助理解。
 

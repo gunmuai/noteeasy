@@ -19,6 +19,7 @@ from common import (
     find_ffmpeg,
     get_bilibili_cookie_path,
 )
+from ocr_helper import detect_available_ocr_backends
 
 REQUIRED_PACKAGES = [
     ("yt_dlp", "yt-dlp", True),
@@ -27,6 +28,7 @@ REQUIRED_PACKAGES = [
     ("docx", "python-docx", True),
     ("pymupdf", "PyMuPDF", False),
     ("qrcode", "qrcode", False),
+    ("rapidocr_onnxruntime", "rapidocr-onnxruntime", False),
 ]
 
 
@@ -137,6 +139,7 @@ def run_diagnostics(auto_install: bool = False) -> dict:
         "packages": pkg_report,
         "ffmpeg": ffmpeg_info,
         "pdf_channels": pdf_channels,
+        "ocr_backends": detect_available_ocr_backends(),
         "bilibili_session": check_bilibili_cookie(),
     }
 
@@ -161,6 +164,7 @@ def main() -> int:
         print(f"  FFmpeg   : {'OK' if ff['available'] else 'MISSING'} -> {ff.get('path')}")
         print(f"  HTTPS/Range: {'OK' if ff.get('https_protocol') else 'NO'}")
         print(f"  PDF Modes: {', '.join(report['pdf_channels']) or 'NONE'}")
+        print(f"  OCR Modes: {', '.join(report['ocr_backends']) or 'NONE (vision LLM only)'}")
         bili = report["bilibili_session"]
         bili_msg = (
             f"Cached ({bili['path']})"

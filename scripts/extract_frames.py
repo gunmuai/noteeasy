@@ -411,6 +411,16 @@ def main() -> int:
         "--audio-slice",
         help="Optional START:DURATION (seconds, e.g. '0:180') to pull a tiny 32kbps audio snippet for no-subtitle courses",
     )
+    parser.add_argument(
+        "--ocr",
+        action="store_true",
+        help="Run offline OCR (or optional Vision API) on kept keyframes for text-only models like DeepSeek-V3/R1",
+    )
+    parser.add_argument(
+        "--vision-provider",
+        choices=["glm", "qwen", "siliconflow", "doubao", "kimi", "openai", "gemini"],
+        help="Optional Vision API provider (e.g. free glm-4v-flash) to transcribe handwritten formulas & diagrams",
+    )
     parser.add_argument("--out-dir", required=True, help="Directory to store extracted HD frames & frames_manifest.json")
     args = parser.parse_args()
 
@@ -506,6 +516,15 @@ def main() -> int:
     for item in kept_frames:
         item.pop("_dhash_int", None)
         item["jump_url"] = build_jump_url(webpage_url, item["timestamp_sec"])
+        if args.ocr or args.vision_provider:
+            from ocr_helper import recognize_frame_text
+
+            ocr_res = recognize_frame_text(
+                Path(item["image_path"]),
+                vision_provider=args.vision_provider,
+            )
+            item["ocr_text"] = ocr_res.get("ocr_text", "")
+            item["ocr_engine"] = ocr_res.get("ocr_engine", "none")
     for item in dropped_frames:
         item.pop("_dhash_int", None)
 
