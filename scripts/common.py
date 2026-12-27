@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Shared utilities for NoteEasy scripts (FFmpeg, browser, platform & URL helpers)."""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shutil
+import sys
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def configure_stdio_utf8() -> None:
+    """Ensure UTF-8 stdout/stderr on Windows terminals so CJK JSON/logs never garble."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def get_noteeasy_home() -> Path:
+    custom = os.environ.get("NOTEEASY_HOME")
+    base = Path(custom).expanduser() if custom else (Path.home() / ".noteeasy")
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_bilibili_cookie_path() -> Path:
+    cookie_dir = get_noteeasy_home() / "cookies"
+    cookie_dir.mkdir(parents=True, exist_ok=True)
+    return cookie_dir / "bilibili.txt"
+
+
+def find_ffmpeg() -> str | None:
+    """Locate FFmpeg binary from env override, system PATH, or imageio-ffmpeg bundle."""
+    env_bin = os.environ.get("NOTEEASY_FFMPEG")
+    if env_bin and Path(env_bin).is_file():
+        return str(Path(env_bin).resolve())
+
+    which_bin = shutil.which("ffmpeg")
+    if which_bin:
+        return which_bin
+
+    try:
+        import imageio_ffmpeg
+
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled and Path(bundled).is_file():
+            return bundled
+    except Exception:
+        pass
+
+    return None
+
+
+def find_chromium_browser() -> str | None:
+    """Locate a local Chromium-based browser (Edge / Chrome / Chromium) for headless PDF & media sniffing."""
+    env_browser = os.environ.get("NOTEEASY_BROWSER")
+    if env_browser and Path(env_browser).is_file():
+        return str(Path(env_browser).resolve())
+
+    system = platform.system()
+    candidates: list[str] = []
+
+    if system == "Windows":
+        prog_files = [
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            os.environ.get("LOCALAPPDATA", ""),
+        ]
+        rel_paths = [
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"Google\Chrome\Application\chrome.exe",
+            r"Chromium\Application\chrome.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        ]
+        for root in prog_files:
+            if not root:
+                continue
+            for rel in rel_paths:
+                candidates.append(str(Path(root) / rel))
+    elif system == "Darwin":
+        candidates.extend(
+            [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            ]
+        )
+
+    for name in (
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "msedge",
+        "chrome",
+    ):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+
+    for path_str in candidates:
+        if path_str and Path(path_str).is_file():
+            return path_str
+
+    return None
+
+
+def detect_platform(url: str) -> str:
+    """Classify input URL platform."""
+    lower = url.lower()
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    path = (parsed.path or "").lower()
+
+    if any(path.endswith(ext) for ext in (".mp4", ".m3u8", ".mkv", ".webm", ".mov", ".flv")):
+        return "direct_media"
+    if "bilibili.com" in host or "b23.tv" in host or "bilivideo." in host:
+        return "bilibili"
+    if "youtube.com" in host or "youtu.be" in host:
+        return "youtube"
+    if any(
+        domain in host
+        for domain in (
+            "icourse163.org",
+            "xuetangx.com",
+            "chaoxing.com",
+            "zhihuishu.com",
+            "coursera.org",
+            "edx.org",
+            "mooc.",
+            ".edu.cn",
+            ".edu",
+        )
+    ) or "mooc" in lower:
+        return "mooc"
+    return "generic"
+
+
+def default_headers_for_url(url: str, referer_override: str | None = None) -> dict[str, str]:
+    """Return appropriate anti-hotlink HTTP headers for a target URL."""
+    headers: dict[str, str] = {"User-Agent": DEFAULT_UA}
+    if referer_override:
+        headers["Referer"] = referer_override
+        return headers
+
+    plat = detect_platform(url)
+    parsed = urlparse(url)
+    if plat == "bilibili":
+        headers["Referer"] = "https://www.bilibili.com/"
+        headers["Origin"] = "https://www.bilibili.com"
+    elif parsed.scheme in ("http", "https") and parsed.netloc:
+        headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
+    return headers
+
+
+def format_ffmpeg_headers(headers: dict[str, str]) -> str:
+    """Format HTTP header dict for FFmpeg -headers flag (CRLF-terminated lines)."""
+    if not headers:
+        return ""
+    lines = [f"{k}: {v}" for k, v in headers.items() if v]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def format_timestamp(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def parse_timestamp(raw: str | int | float) -> float:
+    """Parse seconds ('125.5') or 'MM:SS' / 'HH:MM:SS' into float seconds."""
+    if isinstance(raw, (int, float)):
+        return max(0.0, float(raw))
+    text = str(raw).strip()
+    if not text:
+        raise ValueError("Empty timestamp")
+    if ":" not in text:
+        return max(0.0, float(text))
+    parts = [float(p) for p in text.split(":")]
+    if len(parts) == 2:
+        return max(0.0, parts[0] * 60.0 + parts[1])
+    if len(parts) == 3:
+        return max(0.0, parts[0] * 3600.0 + parts[1] * 60.0 + parts[2])
+    raise ValueError(f"Unsupported timestamp format: {raw}")
+
+
+def build_jump_url(webpage_url: str, seconds: float) -> str:
+    """Build a clickable deep-link URL jumping straight to the target second."""
+    if not webpage_url or not webpage_url.startswith(("http://", "https://")):
+        return webpage_url or ""
+
+    sec = max(0, int(round(seconds)))
+    parsed = urlparse(webpage_url)
+    host = (parsed.netloc or "").lower()
+    query_items = dict(parse_qsl(parsed.query, keep_blank_values=True))
+
+    if "bilibili.com" in host:
+        query_items["t"] = str(sec)
+        new_query = urlencode(query_items, doseq=True)
+        return urlunparse(parsed._replace(query=new_query))
+
+    if "youtube.com" in host or "youtu.be" in host:
+        query_items["t"] = f"{sec}s"
+        new_query = urlencode(query_items, doseq=True)
+        return urlunparse(parsed._replace(query=new_query))
+
+    # Generic / MOOC fallback using standard HTML5 Media Fragment URI
+    frag = f"t={sec}"
+    return urlunparse(parsed._replace(fragment=frag))
+
+
+def safe_slug(text: str, max_len: int = 64) -> str:
+    """Sanitize title into a cross-platform safe filename while keeping CJK characters."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (text or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._")
+    if not cleaned:
+        return "noteeasy_notes"
+    return cleaned[:max_len].strip(" ._")

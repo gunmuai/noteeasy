@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local runtime & user secrets (NEVER commit cookies or session files)
+.noteeasy_work/
+output/
+tmp/
+cookies.txt
+*.cookies.txt
+qr_login*.png
+qr_state*.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+~$*.docx
