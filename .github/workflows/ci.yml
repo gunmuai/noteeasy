@@ -32,3 +32,6 @@ jobs:
 
       - name: Run full pytest unit + local MP4 E2E regression suite
         run: pytest -v
+
+      - name: Run DeepSeek Harness (DSH) native plugin self-test
+        run: node tests/test_dsh_plugin.mjs

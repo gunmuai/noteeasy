@@ -346,6 +346,31 @@ class TestNoteEasyCore(unittest.TestCase):
             self.assertIn("validation", def_rep)
             self.assertTrue(def_rep["validation"]["ok"])
 
+    def test_dsh_plugin_bundle_manifest_contract(self) -> None:
+        """Verify DeepSeek Harness (dsh-market / awesome-dsh-plugin) manifest & asset contract."""
+        pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(pkg["name"], "noteeasy")
+        self.assertEqual(pkg.get("dsh", {}).get("bundle", {}).get("patch"), "./cordis.patch.yml")
+        self.assertEqual(pkg.get("main"), "./dsh/index.js")
+
+        patch_txt = (REPO_ROOT / "cordis.patch.yml").read_text(encoding="utf-8")
+        self.assertIn("name: noteeasy", patch_txt)
+
+        entry_txt = (REPO_ROOT / "dsh" / "index.js").read_text(encoding="utf-8")
+        self.assertIn("export const name = 'noteeasy'", entry_txt)
+        self.assertIn("export const inject = ['tools']", entry_txt)
+        self.assertIn("export function apply(", entry_txt)
+
+        shots = json.loads((REPO_ROOT / "screenshots.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(shots), 2)
+        for rel in shots:
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing screenshot: {rel}")
+
+        icon_path = REPO_ROOT / "assets" / "icon.png"
+        self.assertTrue(icon_path.is_file())
+        with Image.open(icon_path) as im:
+            self.assertEqual(im.size, (256, 256))
+
 
 if __name__ == "__main__":
     unittest.main()

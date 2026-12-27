@@ -29,7 +29,7 @@
   - **细节拉满的双通道渲染**：`python-docx` 原生生成可编辑 Word（中英双字体、**公式原生真上下标**、可点击回跳原片秒数的超链接）；独立 HTML5+CSS 驱动本地 Chromium Headless 直出矢量 PDF，并自动注入 **PDF 侧边栏章节书签大纲（GoodNotes / 平板阅读器一键跳章节）+ 页脚页码**；支持 `--with-md` 同步导出 Obsidian / Notion 友好 Markdown。
 - **全生态主流大模型与全客户端通吃**：
   - **多模态与纯文本模型双兼容**：不仅支持 Gemini、Claude、GPT-4o、智谱 `GLM-4V`、通义 `Qwen2.5-VL`、豆包视觉版、Kimi 多模态直接看图，还专为 **`DeepSeek-V3 / DeepSeek-R1`** 等纯文本模型内置了 **RapidOCR 本地离线识图兜底** 与 **“轻量视觉模型 + DeepSeek”双模型协同**；
-  - **三种接入方式**：① 标准 `SKILL.md`（Antigravity / Claude Code / Cursor / Cline / Roo Code / Trae）；② 标准 **`mcp_server.py`**（Cherry Studio / Chatbox / Dify / Claude Desktop 等任意 MCP 客户端）；③ 独立 **`auto_note.py` CLI**（直连国内外主流模型 API 一条命令成稿）。
+  - **四种接入方式**：① 标准 `SKILL.md`（Antigravity / Claude Code / Cursor / Cline / Roo Code / Trae）；② **DeepSeek Harness (DSH / `dsh-market`) 原生插件**（零 npm 编译依赖，直接注册 `noteeasy_prepare_video` / `noteeasy_inspect` / `noteeasy_render_notes` 三个工具）；③ 标准 **`mcp_server.py`**（Cherry Studio / Chatbox / Dify / Claude Desktop 等任意 MCP 客户端）；④ 独立 **`auto_note.py` CLI**（直连国内外主流模型 API 一条命令成稿）。
 
 ---
 
@@ -152,6 +152,19 @@ python scripts/auth_bilibili.py
 > **💡 为什么建议顺手带上“做笔记 / 期末复习 / noteeasy”？**
 > 如果只发送一条光秃秃的网址、没有任何文字说明，AI 可能会先追问你“是要在浏览器中打开它，还是要总结网页？”。只要附带 **“做笔记”、“期末复习”** 或 **`noteeasy`** 任意一个词，Agent 就会 100% 自动唤醒本 Skill，一口气跑完 **探流 → HTTP Range 秒级抽帧 → 读图提炼 → 同步输出 `.docx` + `.pdf`**。
 
+### 在 DeepSeek Harness (DSH) / `dsh-market` 中作为原生插件安装
+
+支持在 DeepSeek Harness（`dsh web` 或 DSH 桌面端）直接安装，零 npm 构建依赖，自动向 DSH 注册 `noteeasy_prepare_video`、`noteeasy_inspect`、`noteeasy_render_notes` 三个低 Token 工具（默认开启离线 RapidOCR，DeepSeek 纯文本模型也能直接读懂 PPT 与板书）：
+
+```bash
+# 通过 GitHub Release 预构建包秒装（推荐，免构建授权）
+dsh plugin --profile web add https://github.com/gunmuai/noteeasy/releases/download/v1.3.1/noteeasy-1.3.1.tgz
+
+# 或直接从 GitHub 仓库安装
+dsh plugin --profile web add github:gunmuai/noteeasy
+```
+> 首次使用请确保本机已安装 Python 3.10+ 与核心依赖（`pip install -r requirements.txt`），也可在 DSH 对话中直接调用 `noteeasy_inspect(action="doctor")` 自检环境。
+
 ### 在 Cherry Studio / Chatbox / Cline / Cursor 中作为 MCP 服务使用（适配 DeepSeek & GLM）
 
 任何支持 **MCP（Model Context Protocol）** 的桌面客户端，只需在 `mcpServers` 配置中添加：
@@ -211,11 +224,18 @@ noteeasy/
 ├── SKILL.md                       # AI Agent 主控工作流指令
 ├── README.md                      # 项目说明文档
 ├── LICENSE                        # MIT 开源许可证
+├── package.json                   # DeepSeek Harness (DSH) 原生插件清单（含 dsh.bundle）
+├── cordis.patch.yml               # DSH Cordis 插件挂载配置
+├── screenshots.json               # dsh-market 市场详情页轮播实拍图配置
 ├── pyproject.toml                 # PEP 621 打包与可选 extras（[ocr] / [asr] / [dev] / [all]）
 ├── requirements.txt               # Python 核心依赖清单
 ├── requirements-asr.txt           # 可选本地离线 ASR 依赖（faster-whisper）
 ├── requirements-dev.txt           # 开发与 CI 回归测试依赖（pytest）
-├── .github/workflows/ci.yml       # GitHub Actions 自动化 CI（Python 3.11/3.12 全量 pytest）
+├── .github/workflows/ci.yml       # GitHub Actions 自动化 CI（Python 3.11/3.12 pytest + Node.js DSH 插件自检）
+├── assets/
+│   └── icon.png                   # dsh-market 插件市场方形卡片图标（256x256 PNG）
+├── dsh/
+│   └── index.js                   # DSH 原生 Cordis 插件桥接入口（零依赖纯 ESM）
 ├── scripts/
 │   ├── common.py                  # 跨平台 FFmpeg/浏览器定位、视频级缓存键、CDN TTL 检测与本地路径配置
 │   ├── doctor.py                  # 环境、PDF、OCR 与 ASR（含一键安装命令与兼容指引）自检脚本
@@ -236,7 +256,8 @@ noteeasy/
 ├── examples/
 │   └── sample_note_payload.json   # 算法课精编笔记示例数据
 └── tests/
-    ├── test_core.py               # 核心模块单元测试套件
+    ├── test_core.py               # 核心模块与 DSH 清单单元测试套件
+    ├── test_dsh_plugin.mjs        # DSH Cordis 原生插件 Node.js 自动化端到端自检
     └── test_e2e_local_video.py    # 合成小 MP4 全链路端到端测试与耗时/上下文基准统计
 ```
 

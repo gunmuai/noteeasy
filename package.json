@@ -1,0 +1,63 @@
+{
+  "name": "noteeasy",
+  "version": "1.3.1",
+  "description": "Turn Bilibili, YouTube, and university MOOC videos into concise Word (.docx) and bookmarked PDF (.pdf) study notes via FFmpeg HTTP Range remote frame extraction without downloading the full video.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dsh/index.js",
+  "exports": {
+    ".": "./dsh/index.js",
+    "./dsh": "./dsh/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dsh",
+    "scripts",
+    "references",
+    "examples",
+    "docs",
+    "assets",
+    "SKILL.md",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+    "requirements.txt",
+    "requirements-asr.txt",
+    "cordis.patch.yml",
+    "screenshots.json"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "agent-skill",
+    "video-notes",
+    "study-notes",
+    "bilibili",
+    "youtube",
+    "mooc",
+    "ffmpeg",
+    "docx",
+    "pdf"
+  ],
+  "author": "gunmuai",
+  "homepage": "https://github.com/gunmuai/noteeasy#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gunmuai/noteeasy.git"
+  },
+  "bugs": {
+    "url": "https://github.com/gunmuai/noteeasy/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node tests/test_dsh_plugin.mjs"
+  }
+}
