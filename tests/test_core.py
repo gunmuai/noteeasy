@@ -18,9 +18,26 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-from common import build_jump_url, detect_platform, format_timestamp, parse_timestamp  # noqa: E402
-from extract_frames import auto_crop_black_bars, compute_dhash, deduplicate_frames  # noqa: E402
-from probe_video import clean_and_merge_segments, parse_subtitle_payload  # noqa: E402
+from common import (  # noqa: E402
+    build_jump_url,
+    build_video_cache_key,
+    detect_platform,
+    format_timestamp,
+    is_stream_url_fresh,
+    parse_timestamp,
+)
+from extract_frames import (  # noqa: E402
+    auto_crop_black_bars,
+    build_contact_sheet,
+    compute_dhash,
+    deduplicate_frames,
+    load_cached_frame_entry,
+)
+from probe_video import (  # noqa: E402
+    clean_and_merge_segments,
+    generate_transcript_digest,
+    parse_subtitle_payload,
+)
 from render_notes import latex_to_math_html, latex_to_readable_unicode  # noqa: E402
 
 
@@ -164,6 +181,7 @@ class TestNoteEasyCore(unittest.TestCase):
             responses = [json.loads(line) for line in out.strip().splitlines()]
             self.assertEqual(len(responses), 3)
             tool_names = {t["name"] for t in responses[1]["result"]["tools"]}
+            self.assertIn("noteeasy_prepare_video", tool_names)
             self.assertIn("noteeasy_list_episodes", tool_names)
             self.assertIn("noteeasy_read_transcript", tool_names)
 
@@ -171,6 +189,85 @@ class TestNoteEasyCore(unittest.TestCase):
             self.assertEqual(page_data["start_line"], 6)
             self.assertEqual(page_data["end_line"], 10)
             self.assertTrue(page_data["has_more"])
+
+    def test_v13_staged_cache_contact_sheet_digest_and_asr_doctor(self) -> None:
+        # 1. Deterministic video cache keys & CDN stream TTL freshness guard
+        self.assertEqual(
+            build_video_cache_key("https://www.bilibili.com/video/BV1Eb411u7Fw?p=3"),
+            "bilibili_BV1Eb411u7Fw_p3",
+        )
+        self.assertEqual(
+            build_video_cache_key("https://youtu.be/dQw4w9WgXcQ"),
+            "youtube_dQw4w9WgXcQ",
+        )
+        self.assertFalse(
+            is_stream_url_fresh({"stream_url": "https://cdn.example.com/v.m4s?deadline=1700000000", "probed_at": 1700000000})
+        )
+        self.assertTrue(
+            is_stream_url_fresh({"stream_url": "https://cdn.example.com/v.m4s?deadline=2999999999", "probed_at": 1700000000})
+        )
+
+        # 2. Long transcript structural digest compression
+        long_segs = [
+            {"start": i * 25.0, "end": i * 25.0 + 20.0, "text": f"第{i}段讲解，核心定理公式推导要点 {i}"}
+            for i in range(80)
+        ]
+        digest_md = generate_transcript_digest(long_segs, chapters=[], duration_sec=2000.0, title="高数长课测试")
+        self.assertIn("字幕结构化速览", digest_md)
+        self.assertIn("`L1-", digest_md)
+
+        # 3. Cached frame reuse + Contact Sheet grid + render --skip-if-fresh & preview_sheet.png
+        with tempfile.TemporaryDirectory(prefix="noteeasy_v13_") as tmp:
+            tmp_dir = Path(tmp)
+            f1 = tmp_dir / "frame_t00120s.jpg"
+            f2 = tmp_dir / "frame_t00360s.jpg"
+            for fp, col in ((f1, (40, 80, 60)), (f2, (50, 70, 110))):
+                im = Image.new("RGB", (640, 360), col)
+                dr = ImageDraw.Draw(im)
+                dr.rectangle([40, 40, 600, 320], outline=(240, 240, 240), width=4)
+                im.save(fp)
+
+            reused = load_cached_frame_entry(f1, 120.0, {})
+            self.assertIsNotNone(reused)
+            self.assertTrue(reused["cached"])
+            self.assertEqual(reused["elapsed_ms"], 0)
+
+            sheet = build_contact_sheet(
+                [
+                    {"timestamp_label": "02:00", "image_path": str(f1)},
+                    {"timestamp_label": "06:00", "image_path": str(f2)},
+                ],
+                tmp_dir / "contact_sheet.jpg",
+            )
+            self.assertIsNotNone(sheet)
+            self.assertTrue(Path(sheet).is_file())
+
+            # Verify render_notes --render-preview creates preview_sheet.png and --skip-if-fresh works
+            sample_json = REPO_ROOT / "examples" / "sample_note_payload.json"
+            r1 = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "render_notes.py"), "--input", str(sample_json), "--out-dir", str(tmp_dir / "out"), "--render-preview"],
+                capture_output=True, text=True, encoding="utf-8", timeout=60,
+            )
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            rep1 = json.loads(r1.stdout)
+            self.assertTrue(rep1["preview_sheet_path"] and Path(rep1["preview_sheet_path"]).is_file())
+
+            r2 = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "render_notes.py"), "--input", str(sample_json), "--out-dir", str(tmp_dir / "out"), "--skip-if-fresh"],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(r2.returncode, 0)
+            self.assertTrue(json.loads(r2.stdout)["skipped_cached"])
+
+        # 4. Doctor actionable ASR diagnostics + pyproject.toml extras
+        self.assertIn("[asr]", (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8").replace("asr =", "[asr]"))
+        doc_proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "doctor.py"), "--json"],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        doc_json = json.loads(doc_proc.stdout)
+        self.assertIn("asr_diagnostics", doc_json)
+        self.assertIn("pyproject_extras", doc_json["asr_diagnostics"]["install_commands"])
 
 
 if __name__ == "__main__":

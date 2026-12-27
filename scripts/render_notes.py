@@ -1697,22 +1697,43 @@ def build_markdown(payload: dict, out_md: Path, base_dir: Path, include_quiz: bo
     out_md.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
-def render_pdf_previews(pdf_path: Path, preview_dir: Path, max_pages: int = 6) -> list[str]:
-    """Render first N PDF pages to PNG images for visual QA inspection by the AI Agent."""
+def render_pdf_previews(pdf_path: Path, preview_dir: Path, max_pages: int = 6) -> tuple[list[str], str | None]:
+    """Render first N PDF pages to PNGs AND stitch a single 2-column preview_sheet.png for 1-call Agent QA."""
     try:
         import pymupdf
 
         preview_dir.mkdir(parents=True, exist_ok=True)
         paths: list[str] = []
+        thumbs: list[Image.Image] = []
         with pymupdf.open(str(pdf_path)) as doc:
             for idx in range(min(len(doc), max_pages)):
                 pix = doc[idx].get_pixmap(dpi=144)
                 p_out = preview_dir / f"page_{idx + 1:02d}.png"
                 pix.save(str(p_out))
                 paths.append(str(p_out.resolve()))
-        return paths
+                with Image.open(p_out) as im:
+                    rgb = im.convert("RGB")
+                    tw = 620
+                    th = int(round(rgb.height * (tw / float(max(1, rgb.width)))))
+                    thumbs.append(rgb.resize((tw, th), Image.Resampling.LANCZOS))
+
+        sheet_path: str | None = None
+        if thumbs:
+            cols = 1 if len(thumbs) == 1 else 2
+            rows = (len(thumbs) + cols - 1) // cols
+            cw = max(t.width for t in thumbs)
+            ch = max(t.height for t in thumbs)
+            pad = 16
+            sheet = Image.new("RGB", (cols * cw + (cols + 1) * pad, rows * ch + (rows + 1) * pad), (241, 245, 249))
+            for i, t in enumerate(thumbs):
+                r, c = divmod(i, cols)
+                sheet.paste(t, (pad + c * (cw + pad), pad + r * (ch + pad)))
+            sp = preview_dir / "preview_sheet.png"
+            sheet.save(sp, optimize=True)
+            sheet_path = str(sp.resolve())
+        return paths, sheet_path
     except Exception:
-        return []
+        return [], None
 
 
 def main() -> int:
@@ -1728,9 +1749,14 @@ def main() -> int:
         help="Also export Obsidian/Notion-compatible Markdown (.md) alongside .docx and .pdf",
     )
     parser.add_argument(
+        "--skip-if-fresh",
+        action="store_true",
+        help="Skip re-rendering if existing .docx and .pdf are already newer than the input JSON",
+    )
+    parser.add_argument(
         "--render-preview",
         action="store_true",
-        help="Export PNG page previews of the PDF (using PyMuPDF) for Agent visual inspection",
+        help="Export PNG page previews and a combined preview_sheet.png for 1-call Agent visual inspection",
     )
     args = parser.parse_args()
 
@@ -1746,6 +1772,25 @@ def main() -> int:
     pdf_out = out_dir / f"{stem}.pdf"
     md_out = out_dir / f"{stem}.md"
     include_quiz = not args.no_quiz
+
+    if (
+        args.skip_if_fresh
+        and docx_out.is_file()
+        and pdf_out.is_file()
+        and docx_out.stat().st_mtime >= in_path.stat().st_mtime
+        and pdf_out.stat().st_mtime >= in_path.stat().st_mtime
+    ):
+        report = {
+            "ok": True,
+            "skipped_cached": True,
+            "docx_path": str(docx_out),
+            "docx_size_kb": round(docx_out.stat().st_size / 1024.0, 1),
+            "pdf_path": str(pdf_out),
+            "pdf_size_kb": round(pdf_out.stat().st_size / 1024.0, 1),
+            "md_path": str(md_out) if md_out.is_file() else None,
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
 
     # 1. Build Word (.docx)
     build_docx(payload, docx_out, base_dir=base_dir, include_quiz=include_quiz)
@@ -1766,6 +1811,7 @@ def main() -> int:
         pdf_channel = "pymupdf_story"
 
     preview_images: list[str] = []
+    preview_sheet_path: str | None = None
     page_count = None
     bookmark_count = 0
     if pdf_channel and pdf_out.is_file():
@@ -1778,10 +1824,11 @@ def main() -> int:
         except Exception:
             pass
         if args.render_preview:
-            preview_images = render_pdf_previews(pdf_out, out_dir / "preview")
+            preview_images, preview_sheet_path = render_pdf_previews(pdf_out, out_dir / "preview")
 
     report = {
         "ok": docx_out.is_file() and pdf_out.is_file(),
+        "skipped_cached": False,
         "docx_path": str(docx_out),
         "docx_size_kb": round(docx_out.stat().st_size / 1024.0, 1) if docx_out.is_file() else 0,
         "pdf_path": str(pdf_out) if pdf_out.is_file() else None,
@@ -1790,6 +1837,7 @@ def main() -> int:
         "pdf_page_count": page_count,
         "pdf_bookmarks": bookmark_count,
         "md_path": str(md_out) if (args.with_md and md_out.is_file()) else None,
+        "preview_sheet_path": preview_sheet_path,
         "preview_images": preview_images,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))

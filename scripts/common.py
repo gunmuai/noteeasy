@@ -3,13 +3,43 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import platform
 import re
 import shutil
 import sys
+import tempfile
+import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_local_config() -> dict:
+    cfg_file = REPO_ROOT / "noteeasy.local.json"
+    if cfg_file.is_file():
+        try:
+            return json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+        except Exception:
+            return {}
+    return {}
+
+
+LOCAL_CONFIG = _load_local_config()
+
+# Redirect Python tempfile directory off C: drive whenever temp_dir is configured in noteeasy.local.json
+if LOCAL_CONFIG.get("temp_dir"):
+    _custom_tmp = Path(LOCAL_CONFIG["temp_dir"]).expanduser()
+    try:
+        _custom_tmp.mkdir(parents=True, exist_ok=True)
+        os.environ["TMP"] = str(_custom_tmp)
+        os.environ["TEMP"] = str(_custom_tmp)
+        tempfile.tempdir = str(_custom_tmp)
+    except Exception:
+        pass
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -30,8 +60,15 @@ def configure_stdio_utf8() -> None:
 
 
 def get_noteeasy_home() -> Path:
-    custom = os.environ.get("NOTEEASY_HOME")
+    custom = os.environ.get("NOTEEASY_HOME") or LOCAL_CONFIG.get("home_dir")
     base = Path(custom).expanduser() if custom else (Path.home() / ".noteeasy")
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_default_output_dir() -> Path:
+    custom = os.environ.get("NOTEEASY_OUTPUT_DIR") or LOCAL_CONFIG.get("default_output_dir")
+    base = Path(custom).expanduser() if custom else (REPO_ROOT / "output")
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -40,6 +77,69 @@ def get_bilibili_cookie_path() -> Path:
     cookie_dir = get_noteeasy_home() / "cookies"
     cookie_dir.mkdir(parents=True, exist_ok=True)
     return cookie_dir / "bilibili.txt"
+
+
+def build_video_cache_key(url: str, page: int | None = None) -> str:
+    """Build a stable, filesystem-safe cache key from video platform + ID + part number."""
+    plat = detect_platform(url)
+    parsed = urlparse(url)
+    qs = dict(parse_qsl(parsed.query))
+
+    if plat == "bilibili":
+        m = re.search(r"(BV[0-9A-Za-z]{10}|av\d+)", url, re.IGNORECASE)
+        vid = m.group(1) if m else hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+        p_num = page if page is not None else (int(qs["p"]) if qs.get("p", "").isdigit() else 1)
+        return f"bilibili_{vid}_p{p_num}"
+
+    if plat == "youtube":
+        vid = qs.get("v")
+        if not vid and "youtu.be" in (parsed.netloc or "").lower():
+            vid = parsed.path.strip("/").split("/")[0]
+        if not vid:
+            m = re.search(r"/(?:shorts|embed|live)/([A-Za-z0-9_-]{6,})", parsed.path)
+            vid = m.group(1) if m else hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+        return f"youtube_{vid}"
+
+    digest = hashlib.sha1(url.strip().encode("utf-8")).hexdigest()[:12]
+    suffix = f"_p{page}" if page is not None else ""
+    return f"{plat}_{digest}{suffix}"
+
+
+def get_job_cache_dir(url: str, page: int | None = None) -> Path:
+    """Return deterministic staged cache directory for a given video (and episode/part)."""
+    job_dir = get_noteeasy_home() / "jobs" / build_video_cache_key(url, page=page)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    return job_dir
+
+
+def is_stream_url_fresh(probe_data: dict, max_age_sec: int = 3600, min_ttl_sec: int = 180) -> bool:
+    """Verify cached CDN stream_url is still valid (checks signed deadline/expire params + probe age)."""
+    stream_url = str(probe_data.get("stream_url") or "")
+    if not stream_url:
+        return False
+
+    now = time.time()
+    qs = dict(parse_qsl(urlparse(stream_url).query))
+    for ttl_key in ("deadline", "expire", "expires", "exp"):
+        raw_val = qs.get(ttl_key)
+        if raw_val and raw_val.isdigit():
+            exp_ts = int(raw_val)
+            # Only treat as Unix epoch seconds if > 1_600_000_000
+            if exp_ts > 1_600_000_000:
+                return (exp_ts - now) > min_ttl_sec
+
+    probed_at = probe_data.get("probed_at")
+    if isinstance(probed_at, (int, float)):
+        return (now - float(probed_at)) < max_age_sec
+    return False
+
+
+def get_asr_python_executable() -> str | None:
+    """Optional external Python (e.g. a Python 3.12 venv) configured for local faster-whisper ASR."""
+    custom = os.environ.get("NOTEEASY_ASR_PYTHON") or LOCAL_CONFIG.get("asr_python")
+    if custom and Path(custom).is_file():
+        return str(Path(custom).resolve())
+    return None
 
 
 def find_ffmpeg() -> str | None:

@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import find_ffmpeg, format_ffmpeg_headers, format_timestamp
+from common import find_ffmpeg, format_ffmpeg_headers, format_timestamp, get_asr_python_executable
 
 ASR_API_PRESETS = {
     "siliconflow": {
@@ -51,7 +51,9 @@ def detect_available_asr_backends() -> list[str]:
 
         backends.append("faster_whisper_local")
     except Exception:
-        pass
+        ext_py = get_asr_python_executable()
+        if ext_py:
+            backends.append(f"faster_whisper_venv({ext_py})")
     for name, cfg in ASR_API_PRESETS.items():
         if any(os.environ.get(k) for k in cfg["env_keys"]):
             backends.append(f"asr_api:{name}({cfg['model']})")
@@ -219,6 +221,38 @@ def _transcribe_via_api(
     return segments_out
 
 
+def _transcribe_via_external_venv(
+    chunks: list[tuple[float, Path]],
+    ext_python: str,
+    model_size: str = "base",
+) -> list[dict]:
+    """Run faster-whisper inside an isolated Python (e.g. 3.12) venv configured via NOTEEASY_ASR_PYTHON."""
+    spec = [[offset, str(p)] for offset, p in chunks]
+    worker_code = (
+        "import json, sys; from faster_whisper import WhisperModel; "
+        "spec = json.loads(sys.stdin.read()); "
+        "m = WhisperModel(sys.argv[1], device='cpu', compute_type='int8'); out = []; "
+        "for off, fp in spec:\n"
+        "  segs, _ = m.transcribe(fp, beam_size=3, vad_filter=True)\n"
+        "  for s in segs:\n"
+        "    t = (s.text or '').strip()\n"
+        "    if t: out.append({'start': round(off + float(s.start), 2), 'end': round(off + float(s.end), 2), 'text': t})\n"
+        "print(json.dumps(out, ensure_ascii=False))"
+    )
+    proc = subprocess.run(
+        [ext_python, "-c", worker_code, model_size],
+        input=json.dumps(spec),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"External ASR venv failed: {(proc.stderr or '').strip()[:300]}")
+    return json.loads(proc.stdout.strip() or "[]")
+
+
 def transcribe_remote_audio(
     audio_url: str,
     headers: dict[str, str],
@@ -229,10 +263,10 @@ def transcribe_remote_audio(
 ) -> tuple[list[dict], str | None]:
     """Stream compact audio and return (segments, engine_used) without downloading the video."""
     selected_mode: str | None = None
+    ext_py = get_asr_python_executable()
     if provider != "auto":
         selected_mode = provider
     else:
-        # Prefer fast free/configured API first, then local faster-whisper
         for p_name, cfg in ASR_API_PRESETS.items():
             if any(os.environ.get(k) for k in cfg["env_keys"]):
                 selected_mode = p_name
@@ -243,7 +277,10 @@ def transcribe_remote_audio(
 
                 selected_mode = "local"
             except Exception:
-                return [], None
+                if ext_py:
+                    selected_mode = "local_venv"
+                else:
+                    return [], None
 
     with tempfile.TemporaryDirectory(prefix="noteeasy_asr_") as tmp_dir:
         chunks = _dump_compact_audio_chunks(
@@ -257,5 +294,12 @@ def transcribe_remote_audio(
             return [], None
 
         if selected_mode == "local":
-            return _transcribe_local_faster_whisper(chunks), "faster_whisper_local"
+            try:
+                return _transcribe_local_faster_whisper(chunks), "faster_whisper_local"
+            except ImportError:
+                if ext_py:
+                    return _transcribe_via_external_venv(chunks, ext_py), "faster_whisper_venv"
+                raise
+        if selected_mode == "local_venv" and ext_py:
+            return _transcribe_via_external_venv(chunks, ext_py), "faster_whisper_venv"
         return _transcribe_via_api(chunks, provider=selected_mode, api_key=api_key), f"asr_api:{selected_mode}"

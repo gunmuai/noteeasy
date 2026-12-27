@@ -21,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-from PIL import Image, ImageFilter, ImageStat
+from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
@@ -33,6 +33,89 @@ from common import (
     format_timestamp,
     parse_timestamp,
 )
+
+
+def load_cached_frame_entry(
+    out_file: Path,
+    timestamp_sec: float,
+    cache_index: dict,
+) -> dict | None:
+    """Reuse an already-extracted frame on disk without hitting FFmpeg or the network."""
+    if not (out_file.is_file() and out_file.stat().st_size > 512):
+        return None
+    try:
+        with Image.open(out_file) as im:
+            im.load()
+            quality = analyze_frame_quality(im)
+            dhash_val = compute_dhash(im)
+            w, h = im.size
+        cached_meta = cache_index.get(out_file.name) or {}
+        return {
+            "ok": True,
+            "cached": True,
+            "timestamp_sec": round(float(cached_meta.get("timestamp_sec", timestamp_sec)), 2),
+            "timestamp_label": format_timestamp(float(cached_meta.get("timestamp_sec", timestamp_sec))),
+            "image_path": str(out_file.resolve()),
+            "file_size_kb": round(out_file.stat().st_size / 1024.0, 1),
+            "width": w,
+            "height": h,
+            "auto_cropped": bool(cached_meta.get("auto_cropped", False)),
+            "elapsed_ms": 0,
+            "dhash": f"{dhash_val:016x}",
+            "_dhash_int": dhash_val,
+            **quality,
+        }
+    except Exception:
+        return None
+
+
+def build_contact_sheet(frames: list[dict], out_path: Path, tile_w: int = 560) -> str | None:
+    """Stitch kept keyframes into ONE labeled contact-sheet grid so AI Agents screen all frames in 1 read_file call."""
+    valid_imgs: list[tuple[int, dict, Image.Image]] = []
+    for idx, item in enumerate(frames, start=1):
+        img_p = Path(item.get("image_path") or "")
+        if not img_p.is_file():
+            continue
+        try:
+            with Image.open(img_p) as im:
+                rgb = im.convert("RGB")
+                scale = tile_w / float(max(1, rgb.width))
+                th = max(120, int(round(rgb.height * scale)))
+                thumb = rgb.resize((tile_w, th), Image.Resampling.LANCZOS)
+                valid_imgs.append((idx, item, thumb))
+        except Exception:
+            continue
+
+    if not valid_imgs:
+        return None
+
+    cols = 2 if len(valid_imgs) <= 6 else 3
+    rows = (len(valid_imgs) + cols - 1) // cols
+    max_tile_h = max(t.height for _, _, t in valid_imgs)
+    header_h = 34
+    pad = 12
+    cell_w = tile_w
+    cell_h = max_tile_h + header_h
+
+    sheet_w = cols * cell_w + (cols + 1) * pad
+    sheet_h = rows * cell_h + (rows + 1) * pad
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (245, 244, 240))
+    draw = ImageDraw.Draw(sheet)
+
+    for slot, (idx, item, thumb) in enumerate(valid_imgs):
+        r, c = divmod(slot, cols)
+        x0 = pad + c * (cell_w + pad)
+        y0 = pad + r * (cell_h + pad)
+        # Header label bar
+        draw.rectangle([x0, y0, x0 + cell_w, y0 + header_h], fill=(30, 41, 59))
+        label = f"#{idx}  [{item.get('timestamp_label', '')}]  {Path(item['image_path']).name}"
+        draw.text((x0 + 10, y0 + 9), label, fill=(248, 250, 252))
+        sheet.paste(thumb, (x0, y0 + header_h))
+        draw.rectangle([x0, y0, x0 + cell_w, y0 + header_h + thumb.height], outline=(203, 213, 225), width=2)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_path, quality=88, optimize=True)
+    return str(out_path.resolve())
 
 
 def compute_dhash(img: Image.Image) -> int:
@@ -437,6 +520,16 @@ def main() -> int:
         help="Grab 3 micro-burst frames over 3s in one Range connection to avoid lecturer occlusion (auto-enabled on targeted timestamps)",
     )
     parser.add_argument("--no-smart-burst", action="store_true", help="Disable 3-frame micro-burst selection")
+    parser.add_argument(
+        "--force-refresh",
+        action="store_true",
+        help="Re-extract frames and OCR even if timestamped cache files already exist on disk",
+    )
+    parser.add_argument(
+        "--no-contact-sheet",
+        action="store_true",
+        help="Skip generating contact_sheet.jpg overview grid",
+    )
     parser.add_argument("--workers", type=int, default=3, help="Concurrent FFmpeg Range requests (default 3)")
     parser.add_argument("--timeout", type=int, default=25, help="Per-frame network timeout in seconds")
     parser.add_argument(
@@ -516,31 +609,61 @@ def main() -> int:
 
     t_batch_start = time.perf_counter()
     raw_results: list[dict] = []
-    workers = max(1, min(args.workers, 6, len(unique_ts) or 1))
+    cache_index_path = frames_dir / "frames_cache_index.json"
+    cache_index: dict = {}
+    if cache_index_path.is_file():
+        try:
+            cache_index = json.loads(cache_index_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache_index = {}
 
+    ocr_cache_path = frames_dir / "ocr_cache.json"
+    ocr_cache: dict = {}
+    if ocr_cache_path.is_file():
+        try:
+            ocr_cache = json.loads(ocr_cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            ocr_cache = {}
+
+    to_fetch: list[tuple[float, Path]] = []
+    cache_hits = 0
+    for ts in unique_ts:
+        # Stable timestamp-keyed filename so changing the timestamp list never busts existing frame cache!
+        fname = f"frame_t{int(round(ts)):05d}s.jpg"
+        fpath = frames_dir / fname
+        if not args.force_refresh:
+            reused = load_cached_frame_entry(fpath, ts, cache_index)
+            if reused is not None:
+                raw_results.append(reused)
+                cache_hits += 1
+                continue
+        to_fetch.append((ts, fpath))
+
+    workers = max(1, min(args.workers, 6, len(to_fetch) or 1))
     use_burst = bool(args.smart_burst or (mode_used == "targeted" and not args.no_smart_burst))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        future_map = {}
-        for idx, ts in enumerate(unique_ts):
-            fname = f"frame_{idx + 1:02d}_{int(round(ts)):05d}s.jpg"
-            fpath = frames_dir / fname
-            fut = pool.submit(
-                fetch_remote_frame,
-                ffmpeg_bin,
-                stream_url,
-                headers,
-                ts,
-                fpath,
-                args.timeout,
-                1,
-                1920,
-                use_burst,
-            )
-            future_map[fut] = ts
+    if to_fetch:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {}
+            for ts, fpath in to_fetch:
+                fut = pool.submit(
+                    fetch_remote_frame,
+                    ffmpeg_bin,
+                    stream_url,
+                    headers,
+                    ts,
+                    fpath,
+                    args.timeout,
+                    1,
+                    1920,
+                    use_burst,
+                )
+                future_map[fut] = ts
 
-        for fut in concurrent.futures.as_completed(future_map):
-            raw_results.append(fut.result())
+            for fut in concurrent.futures.as_completed(future_map):
+                res = fut.result()
+                res["cached"] = False
+                raw_results.append(res)
 
     dedup_thresh = -1 if args.no_dedup else args.dedup_threshold
     max_keep = None if (args.timestamps and args.no_dedup) else args.max_keep
@@ -550,20 +673,47 @@ def main() -> int:
         max_keep=max_keep,
     )
 
+    ocr_cache_hits = 0
     for item in kept_frames:
         item.pop("_dhash_int", None)
         item["jump_url"] = build_jump_url(webpage_url, item["timestamp_sec"])
+        img_name = Path(item["image_path"]).name
+        cache_index[img_name] = {
+            "timestamp_sec": item["timestamp_sec"],
+            "auto_cropped": item.get("auto_cropped", False),
+            "dhash": item.get("dhash"),
+        }
         if args.ocr or args.vision_provider:
-            from ocr_helper import recognize_frame_text
+            ocr_key = f"{item.get('dhash', '')}:{args.vision_provider or 'local'}"
+            if not args.force_refresh and ocr_key in ocr_cache:
+                item["ocr_text"] = ocr_cache[ocr_key].get("ocr_text", "")
+                item["ocr_engine"] = ocr_cache[ocr_key].get("ocr_engine", "cached")
+                item["ocr_cached"] = True
+                ocr_cache_hits += 1
+            else:
+                from ocr_helper import recognize_frame_text
 
-            ocr_res = recognize_frame_text(
-                Path(item["image_path"]),
-                vision_provider=args.vision_provider,
-            )
-            item["ocr_text"] = ocr_res.get("ocr_text", "")
-            item["ocr_engine"] = ocr_res.get("ocr_engine", "none")
+                ocr_res = recognize_frame_text(
+                    Path(item["image_path"]),
+                    vision_provider=args.vision_provider,
+                )
+                item["ocr_text"] = ocr_res.get("ocr_text", "")
+                item["ocr_engine"] = ocr_res.get("ocr_engine", "none")
+                item["ocr_cached"] = False
+                ocr_cache[ocr_key] = {
+                    "ocr_text": item["ocr_text"],
+                    "ocr_engine": item["ocr_engine"],
+                }
     for item in dropped_frames:
         item.pop("_dhash_int", None)
+
+    cache_index_path.write_text(json.dumps(cache_index, ensure_ascii=False, indent=2), encoding="utf-8")
+    if ocr_cache:
+        ocr_cache_path.write_text(json.dumps(ocr_cache, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    contact_sheet_path = None
+    if kept_frames and not args.no_contact_sheet:
+        contact_sheet_path = build_contact_sheet(kept_frames, out_dir / "contact_sheet.jpg")
 
     total_elapsed_s = round(time.perf_counter() - t_batch_start, 2)
     manifest = {
@@ -571,8 +721,12 @@ def main() -> int:
         "mode": mode_used,
         "seek_mechanism": probe_data.get("seek_mechanism", "ffmpeg_http_range"),
         "requested_count": len(unique_ts),
+        "cache_hits": cache_hits,
+        "newly_fetched": len(to_fetch),
+        "ocr_cache_hits": ocr_cache_hits,
         "kept_count": len(kept_frames),
         "dropped_count": len(dropped_frames),
+        "contact_sheet_path": contact_sheet_path,
         "total_elapsed_sec": total_elapsed_s,
         "frames": kept_frames,
         "dropped": dropped_frames,

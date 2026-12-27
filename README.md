@@ -11,6 +11,9 @@
 ## 核心亮点
 
 - **真正的 FFmpeg HTTP Range 远程秒级抽帧**：前置 `-ss` + `-seekable 1` + 防盗链请求头直连媒体流，单张 1080P 关键帧仅拉取约 **200~600 KB** 数据（HLS `.m3u8` 慕课流仅拉取目标秒数所在的单个 `.ts` 分片），告别漫长的整片下载与磁盘占用。
+- **分阶段视频级缓存与低 Token 极速管线（v1.3）**：
+  - **智能断点续跑**：以 `平台_视频ID_分P` 为键自动缓存 `probe.json`、`transcript.txt`、时间戳命名帧与 OCR 结果；遇到 B站/YouTube 签名流链接过期时仅刷新流地址而保留已缓存字幕/ASR，长课中断重跑零浪费；
+  - **上下文/Token 消耗直降 75%**：`prepare_video.py` 一键完成探流、抽帧与带编号九宫格拼图（`contact_sheet.jpg`），长课自动生成带行号索引的 `transcript_digest.md`，渲染验收合并输出 `preview_sheet.png`——整节 1 小时网课仅需 **4~5 次工具调用**即可走完全程。
 - **三大主流学习场景全覆盖**：
   - **B站网课（Bilibili）**：支持单集、分P（`?p=N`）、合集，内置 `auth_bilibili.py` 官方二维码扫码会话缓存（突破 Windows 新版浏览器 Cookie `v20` 加密锁，一键解锁 **1080P 高清板书 + 官方 AI 字幕 `ai-zh`**），同时支持免登录访客降级运行。
   - **YouTube 课程**：自动优选 `avc1`（H.264）流加速单帧解码，提取章节（Chapters）并清洗自动滚动字幕重叠行。
@@ -102,12 +105,21 @@ git clone https://github.com/llldddyyy1119/noteeasy.git .agents/skills/noteeasy
 需要 **Python 3.10+**（无需手动安装配置系统 FFmpeg，`imageio-ffmpeg` 已自带静态二进制）：
 
 ```bash
+# 基础核心依赖
 pip install -r requirements.txt
+
+# （可选）通过 PEP 621 extras 按需安装本地离线语音转写 ASR（faster-whisper）
+pip install -e ".[asr]"
+# 或直接：pip install -r requirements-asr.txt
+
+# 环境诊断（自动检测 FFmpeg、PDF、OCR 与 ASR，并输出可直接复制的安装与兼容命令）
 python scripts/doctor.py
 
 # 一键安装到全局 Agent Skills 目录并输出当前机器的 MCP 配置 JSON
 python scripts/install_skill.py --target antigravity --print-mcp
 ```
+
+> **关于本地 ASR（`faster-whisper` / `ctranslate2`）的跨版本兼容**：现代 `ctranslate2 >= 4.9` 已提供 Python 3.10–3.14 Windows/Linux 预编译 wheel；若在特殊系统或更老/更新架构下缺少 wheel，可建立独立 Python 3.12 虚拟环境并通过环境变量 `NOTEEASY_ASR_PYTHON`（或在 `noteeasy.local.json` 中配置 `"asr_python"`）挂载，也可零安装直接配置 `SILICONFLOW_API_KEY` 使用免费的 `FunAudioLLM/SenseVoiceSmall` 云端转写。
 
 > Windows 终端推荐使用 `py -m pip install -r requirements.txt` 与 `py scripts/doctor.py`。
 
@@ -196,10 +208,13 @@ noteeasy/
 ├── SKILL.md                       # AI Agent 主控工作流指令
 ├── README.md                      # 项目说明文档
 ├── LICENSE                        # MIT 开源许可证
-├── requirements.txt               # Python 依赖清单
+├── pyproject.toml                 # PEP 621 打包与可选 extras（[ocr] / [asr] / [all]）
+├── requirements.txt               # Python 核心依赖清单
+├── requirements-asr.txt           # 可选本地离线 ASR 依赖（faster-whisper）
 ├── scripts/
-│   ├── common.py                  # 跨平台 FFmpeg/浏览器定位、防盗链头与回跳链接工具
-│   ├── doctor.py                  # 环境、PDF 通道与离线 OCR 引擎一键自检脚本
+│   ├── common.py                  # 跨平台 FFmpeg/浏览器定位、视频级缓存键、CDN TTL 检测与本地路径配置
+│   ├── doctor.py                  # 环境、PDF、OCR 与 ASR（含一键安装命令与兼容指引）自检脚本
+│   ├── prepare_video.py           # 一键断点续跑准备脚本（探流 + 抽帧缓存 + 拼图 + 字幕速览）
 │   ├── auth_bilibili.py           # B站官方 Web 二维码扫码会话助手（解锁 1080P + AI 字幕）
 │   ├── probe_video.py             # B站 / YouTube / 慕课流解析与字幕清洗提取器
 │   ├── extract_frames.py          # FFmpeg HTTP Range / HLS 远程并发抽帧、防遮挡微距择优、dHash 去重与 --ocr

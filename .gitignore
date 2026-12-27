@@ -7,6 +7,7 @@ venv/
 env/
 
 # Local runtime & user secrets (NEVER commit cookies or session files)
+noteeasy.local.json
 .noteeasy_work/
 output/
 tmp/

@@ -21,10 +21,36 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 
 SERVER_INFO = {
     "name": "noteeasy-mcp",
-    "version": "1.2.0",
+    "version": "1.3.0",
 }
 
 TOOLS_SCHEMA = [
+    {
+        "name": "noteeasy_prepare_video",
+        "description": (
+            "Recommended 1-call entrypoint: Uses deterministic video-keyed caching (resumable across interrupted runs) "
+            "to probe stream/subtitles (generating a compact transcript_digest.md for long lectures), extract deduplicated "
+            "1080P keyframes via FFmpeg HTTP Range (skipping cached frames), and stitch a single contact_sheet.jpg so you "
+            "only make ONE read call instead of 10+ calls."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Online lecture URL (Bilibili, YouTube, MOOC)."},
+                "page": {"type": "integer", "description": "Optional 1-based episode number (?p=N)."},
+                "stream_url": {"type": "string", "description": "Optional direct .m3u8/.mp4 override."},
+                "max_keep": {"type": "integer", "description": "Max distinct keyframes to keep (default 10).", "default": 10},
+                "enable_ocr": {
+                    "type": "boolean",
+                    "description": "Extract text from keyframes via cached OCR (recommended true for text-only models like DeepSeek).",
+                    "default": True,
+                },
+                "auto_asr": {"type": "boolean", "description": "Run remote audio ASR if no subtitles exist.", "default": False},
+                "force_refresh": {"type": "boolean", "description": "Ignore existing cache and re-run.", "default": False},
+            },
+            "required": ["url"],
+        },
+    },
     {
         "name": "noteeasy_doctor",
         "description": (
@@ -186,6 +212,27 @@ def _run_script(script_name: str, cli_args: list[str], timeout_sec: int = 180) -
 
 def dispatch_tool_call(name: str, arguments: dict) -> tuple[bool, str]:
     try:
+        if name == "noteeasy_prepare_video":
+            flags = ["--url", arguments["url"]]
+            if arguments.get("page") is not None:
+                flags.extend(["--page", str(arguments["page"])])
+            if arguments.get("stream_url"):
+                flags.extend(["--stream-url", arguments["stream_url"]])
+            if arguments.get("max_keep"):
+                flags.extend(["--max-keep", str(arguments["max_keep"])])
+            if arguments.get("enable_ocr", True):
+                flags.append("--ocr")
+            if arguments.get("auto_asr"):
+                flags.append("--auto-asr")
+            if arguments.get("force_refresh"):
+                flags.append("--force-refresh")
+            res = _run_script("prepare_video.py", flags, timeout_sec=300)
+            rec_file = res.get("recommended_transcript_file")
+            if rec_file and Path(rec_file).is_file():
+                text_preview = Path(rec_file).read_text(encoding="utf-8", errors="replace")
+                res["transcript_digest_inline"] = text_preview[:14000]
+            return bool(res.get("ok", True)), json.dumps(res, ensure_ascii=False, indent=2)
+
         if name == "noteeasy_doctor":
             flags = ["--json"]
             if arguments.get("auto_install"):

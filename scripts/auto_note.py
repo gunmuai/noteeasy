@@ -27,7 +27,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import configure_stdio_utf8
+from common import configure_stdio_utf8, get_default_output_dir, get_job_cache_dir
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
@@ -188,8 +188,9 @@ def main() -> int:
         choices=["glm", "qwen", "siliconflow", "doubao", "kimi", "openai", "gemini"],
         help="Optional companion Vision model (e.g. 'glm' for free glm-4v-flash) when --provider is text-only like deepseek",
     )
-    parser.add_argument("--out-dir", default="./output", help="Output directory for final .docx and .pdf")
-    parser.add_argument("--work-dir", help="Optional persistent intermediate working directory")
+    parser.add_argument("--out-dir", help="Output directory for final .docx and .pdf (defaults to configured output dir)")
+    parser.add_argument("--work-dir", help="Optional custom cache/work dir (defaults to video-keyed resumable cache dir)")
+    parser.add_argument("--force-refresh", action="store_true", help="Ignore cached probe, frames, OCR, and note_payload.json")
     parser.add_argument("--no-quiz", action="store_true", help="Omit self-test quiz")
     args = parser.parse_args()
 
@@ -221,89 +222,105 @@ def main() -> int:
         )
         return 2
 
-    temp_ctx = tempfile.TemporaryDirectory(prefix="noteeasy_auto_") if not args.work_dir else None
-    work_dir = Path(args.work_dir).resolve() if args.work_dir else Path(temp_ctx.name)
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else get_default_output_dir()
+    work_dir = Path(args.work_dir).resolve() if args.work_dir else get_job_cache_dir(args.url)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        # 1. Probe
-        subprocess.check_call([sys.executable, str(SCRIPTS_DIR / "probe_video.py"), "--url", args.url, "--out-dir", str(work_dir)])
-        probe = json.loads((work_dir / "probe.json").read_text(encoding="utf-8"))
-
-        # 2. Extract frames via FFmpeg HTTP Range (+ OCR automatically if primary LLM is text-only!)
-        ext_cmd = [
-            sys.executable,
-            str(SCRIPTS_DIR / "extract_frames.py"),
-            "--probe-json",
-            str(work_dir / "probe.json"),
-            "--max-keep",
-            "8",
-            "--out-dir",
-            str(work_dir),
-        ]
-        if not probe.get("candidate_timestamps"):
-            ext_cmd.append("--discover")
-        if not is_vision_llm:
-            ext_cmd.append("--ocr")
-        if args.vision_provider:
-            ext_cmd.extend(["--vision-provider", args.vision_provider])
-
-        subprocess.check_call(ext_cmd)
-        manifest = json.loads((work_dir / "frames_manifest.json").read_text(encoding="utf-8"))
-        kept_frames = manifest.get("frames") or []
-
-        # 3. Synthesize structured note_payload.json
-        transcript_text = ""
-        if probe.get("transcript_path") and Path(probe["transcript_path"]).is_file():
-            transcript_text = Path(probe["transcript_path"]).read_text(encoding="utf-8", errors="replace")[:28000]
-
-        frames_desc_lines = []
-        for idx, fr in enumerate(kept_frames, start=1):
-            ocr_snippet = (fr.get("ocr_text") or "").replace("\n", " / ")
-            frames_desc_lines.append(
-                f"- Frame #{idx}: timestamp_sec={fr['timestamp_sec']}, timestamp_label={fr['timestamp_label']}, "
-                f"image_path={fr['image_path']}"
-                + (f", 画面识别文本: {ocr_snippet}" if ocr_snippet else "")
-            )
-
-        prompt_body = (
-            f"课程标题: {probe.get('title')}\n"
-            f"平台: {probe.get('platform')} | 讲师: {probe.get('uploader')} | 时长: {probe.get('duration_label')}\n"
-            f"原片链接: {probe.get('webpage_url')}\n"
-            f"今日日期: {date.today().isoformat()}\n\n"
-            f"【远程抽出的候选高清关键帧清单】:\n"
-            + ("\n".join(frames_desc_lines) or "（无可用关键帧）")
-            + "\n\n【视频字幕/时间轴记录】:\n"
-            + (transcript_text or "（该视频无字幕轨道，请依据标题与关键帧画面/OCR识别内容精炼核心知识点）")
-        )
-
-        img_attachments = [Path(fr["image_path"]) for fr in kept_frames] if is_vision_llm else None
-        payload = call_chat_completion(base_url, api_key, model, prompt_body, image_paths=img_attachments)
-        payload.setdefault("meta", {})
-        payload["meta"].setdefault("platform", probe.get("platform", ""))
-        payload["meta"].setdefault("speaker", probe.get("uploader", ""))
-        payload["meta"].setdefault("duration", probe.get("duration_label", ""))
-        payload["meta"].setdefault("source_url", probe.get("webpage_url", ""))
-
-        payload_file = work_dir / "note_payload.json"
-        payload_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        # 4. Render Word + PDF
+    payload_file = work_dir / "note_payload.json"
+    if not args.force_refresh and payload_file.is_file() and payload_file.stat().st_size > 20:
         render_cmd = [
             sys.executable,
             str(SCRIPTS_DIR / "render_notes.py"),
             "--input",
             str(payload_file),
             "--out-dir",
-            str(Path(args.out_dir).resolve()),
+            str(out_dir),
         ]
         if args.no_quiz:
             render_cmd.append("--no-quiz")
         subprocess.check_call(render_cmd)
         return 0
-    finally:
-        if temp_ctx is not None:
-            temp_ctx.cleanup()
+
+    # 1. Probe (reuses fresh video-keyed cache or refreshes only expired stream_url)
+    probe_cmd = [sys.executable, str(SCRIPTS_DIR / "probe_video.py"), "--url", args.url, "--out-dir", str(work_dir)]
+    if args.force_refresh:
+        probe_cmd.append("--force-refresh")
+    subprocess.check_call(probe_cmd)
+    probe = json.loads((work_dir / "probe.json").read_text(encoding="utf-8"))
+
+    # 2. Extract frames via FFmpeg HTTP Range (skips already-cached timestamp frames & OCR)
+    ext_cmd = [
+        sys.executable,
+        str(SCRIPTS_DIR / "extract_frames.py"),
+        "--probe-json",
+        str(work_dir / "probe.json"),
+        "--max-keep",
+        "8",
+        "--out-dir",
+        str(work_dir),
+    ]
+    if not probe.get("candidate_timestamps"):
+        ext_cmd.append("--discover")
+    if not is_vision_llm:
+        ext_cmd.append("--ocr")
+    if args.vision_provider:
+        ext_cmd.extend(["--vision-provider", args.vision_provider])
+    if args.force_refresh:
+        ext_cmd.append("--force-refresh")
+
+    subprocess.check_call(ext_cmd)
+    manifest = json.loads((work_dir / "frames_manifest.json").read_text(encoding="utf-8"))
+    kept_frames = manifest.get("frames") or []
+
+    # 3. Synthesize structured note_payload.json (prefer structured digest on very long lectures to save tokens)
+    transcript_text = ""
+    rec_t = probe.get("recommended_transcript_file") or probe.get("transcript_path")
+    if rec_t and Path(rec_t).is_file():
+        transcript_text = Path(rec_t).read_text(encoding="utf-8", errors="replace")[:24000]
+
+    frames_desc_lines = []
+    for idx, fr in enumerate(kept_frames, start=1):
+        ocr_snippet = (fr.get("ocr_text") or "").replace("\n", " / ")
+        frames_desc_lines.append(
+            f"- Frame #{idx}: timestamp_sec={fr['timestamp_sec']}, timestamp_label={fr['timestamp_label']}, "
+            f"image_path={fr['image_path']}"
+            + (f", 画面识别文本: {ocr_snippet}" if ocr_snippet else "")
+        )
+
+    prompt_body = (
+        f"课程标题: {probe.get('title')}\n"
+        f"平台: {probe.get('platform')} | 讲师: {probe.get('uploader')} | 时长: {probe.get('duration_label')}\n"
+        f"原片链接: {probe.get('webpage_url')}\n"
+        f"今日日期: {date.today().isoformat()}\n\n"
+        f"【远程抽出的候选高清关键帧清单】:\n"
+        + ("\n".join(frames_desc_lines) or "（无可用关键帧）")
+        + "\n\n【视频字幕/结构化速览】:\n"
+        + (transcript_text or "（该视频无字幕轨道，请依据标题与关键帧画面/OCR识别内容精炼核心知识点）")
+    )
+
+    img_attachments = [Path(fr["image_path"]) for fr in kept_frames] if is_vision_llm else None
+    payload = call_chat_completion(base_url, api_key, model, prompt_body, image_paths=img_attachments)
+    payload.setdefault("meta", {})
+    payload["meta"].setdefault("platform", probe.get("platform", ""))
+    payload["meta"].setdefault("speaker", probe.get("uploader", ""))
+    payload["meta"].setdefault("duration", probe.get("duration_label", ""))
+    payload["meta"].setdefault("source_url", probe.get("webpage_url", ""))
+
+    payload_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 4. Render Word + PDF
+    render_cmd = [
+        sys.executable,
+        str(SCRIPTS_DIR / "render_notes.py"),
+        "--input",
+        str(payload_file),
+        "--out-dir",
+        str(out_dir),
+    ]
+    if args.no_quiz:
+        render_cmd.append("--no-quiz")
+    subprocess.check_call(render_cmd)
+    return 0
 
 
 if __name__ == "__main__":

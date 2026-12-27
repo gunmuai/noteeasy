@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "noteeasy"
+version = "1.3.0"
+description = "AI Agent Skill & MCP server for online lecture notes (Bilibili / YouTube / MOOC) via FFmpeg HTTP Range remote keyframe extraction to Word (.docx) and PDF (.pdf)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "yt-dlp>=2024.10.0",
+    "imageio-ffmpeg>=0.5.1",
+    "Pillow>=10.0.0",
+    "python-docx>=1.1.0",
+    "PyMuPDF>=1.24.0",
+    "qrcode>=7.4.2",
+]
+
+[project.optional-dependencies]
+ocr = [
+    "rapidocr-onnxruntime>=1.2.3",
+]
+asr = [
+    "faster-whisper>=1.1.0",
+]
+all = [
+    "rapidocr-onnxruntime>=1.2.3",
+    "faster-whisper>=1.1.0",
+]
+
+[tool.setuptools]
+packages = []
