@@ -33,5 +33,10 @@ all = [
     "faster-whisper>=1.1.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/gunmuai/noteeasy"
+Repository = "https://github.com/gunmuai/noteeasy"
+Issues = "https://github.com/gunmuai/noteeasy/issues"
+
 [tool.setuptools]
 packages = []

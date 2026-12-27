@@ -96,10 +96,10 @@ NoteEasy 同时支持 **原生多模态大模型（直接读帧）** 与 **纯�
 
 ```bash
 # Antigravity 全局 Skill 目录
-git clone https://github.com/llldddyyy1119/noteeasy.git ~/.gemini/config/skills/noteeasy
+git clone https://github.com/gunmuai/noteeasy.git ~/.gemini/config/skills/noteeasy
 
 # 或克隆到任意项目的 Workspace Skill 目录
-git clone https://github.com/llldddyyy1119/noteeasy.git .agents/skills/noteeasy
+git clone https://github.com/gunmuai/noteeasy.git .agents/skills/noteeasy
 ```
 
 ### 2. 安装轻量 Python 依赖并自检
@@ -244,4 +244,4 @@ noteeasy/
 
 ## License
 
-MIT License © 2026 [llldddyyy1119](https://github.com/llldddyyy1119)
+MIT License © 2026 [gunmuai](https://github.com/gunmuai)
